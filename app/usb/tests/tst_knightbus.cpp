@@ -32,14 +32,9 @@ QJsonObject identity()
     return { { "certificate", QString::fromLatin1(cert.toDer().toHex()) },
         { "fingerprint", QString::fromLatin1(cert.digest(QCryptographicHash::Sha256).toHex()) } };
 }
-QString Peer;
-QJsonObject exchange(const QJsonObject&)
-{
-    return identity();
-}
+QJsonObject exchange(const QJsonObject&) { return identity(); }
 const QJsonObject Physical { { "id", "9007199254740993" }, { "registry", "18446744073709551615" },
     { "name", "Test joystick" }, { "vendor", 123 }, { "product", 456 }, { "selectable", true } };
-const QJsonObject Key { { "id", Physical["id"] }, { "generation", "9007199254740994" } };
 QJsonObject options(bool enabled = true)
 {
     return { { "enabled", enabled }, { "library", "/sdk/library" }, { "endpoint", "/service" },
@@ -50,19 +45,11 @@ class FakeControl : public KnightBusControl
 public:
     QStringList calls;
     QStringList inspected;
-    QJsonObject physical = Physical;
-    QJsonObject key = Key;
-    QJsonObject lastExport;
     int opens = 0;
     bool opened = false;
-    bool shared = false;
-    bool exported = false;
-    bool paired = true;
     bool leases = true;
     bool storage = false;
-    bool present = true;
     bool unavailable = false;
-    bool replugDuringSetup = false;
     QString failOperation;
     std::function<void(QString)> after;
     void open(const QString&, const QString&) override
@@ -74,6 +61,21 @@ public:
         opened = true;
     }
     void close() override { opened = false; }
+    bool validIdentity(const QJsonObject& value) override { return value == identity(); }
+    QJsonObject lastActivity;
+    QJsonObject activity(const QJsonObject& request, const std::function<bool()>& cancelled = {}) override
+    {
+        const auto op = request["operation"].toString();
+        calls << op;
+        lastActivity = request;
+        if (after) {
+            after(op);
+        }
+        if ((cancelled && cancelled()) || op == failOperation) {
+            throw KnightBusError { SdkCancelled, "activity cancelled or failed" };
+        }
+        return { { "active", op != "stop" } };
+    }
     QJsonObject call(const QJsonObject& request) override
     {
         Q_ASSERT(opened);
@@ -91,42 +93,12 @@ public:
             return { { "host",
                 QJsonObject { { "value",
                     QJsonObject { { "exporter", true }, { "capture_ready", true }, { "grant_leases", leases },
-                        { "role", "idle" },
-                        { "peers", paired ? QJsonArray { Peer } : QJsonArray {} } } } } } };
+                        { "role", "idle" } } } } } };
         if (op == "physical")
-            return { { "host",
-                QJsonObject { { "value", present ? QJsonArray { physical } : QJsonArray {} } } } };
+            return { { "host", QJsonObject { { "value", QJsonArray { Physical } } } } };
         if (op == "physical-inspect") {
             inspected << args[1].toString();
-            if (replugDuringSetup && exported) {
-                throw KnightBusError { 6, "replugged" };
-            }
             return { { "storage", storage } };
-        }
-        if (op == "list")
-            return { { "devices",
-                exported
-                    ? QJsonArray { QJsonObject { { "key", key }, { "shared", shared }, { "busy", false } } }
-                    : QJsonArray {} } };
-        if (op == "pair") {
-            paired = true;
-            return { { "done", true } };
-        }
-        if (op == "export") {
-            lastExport = request["value"].toObject();
-            exported = true;
-            return { { "done", true } };
-        }
-
-        if (op == "sessions")
-            return { { "sessions", QJsonArray {} } };
-
-        if (op == "lease-grant" || op == "renew-grant" || op == "release-grant") {
-            if (args[1] != key["id"] || args[2] != key["generation"] || args[3] != Peer
-                || args[4].toString().isEmpty()) {
-                throw KnightBusError { 1, "identifier corruption" };
-            }
-            return { { "done", true } };
         }
         throw KnightBusError { 1, "unexpected command" };
     }
@@ -167,7 +139,7 @@ public:
             clientCertificateSeen = !socket->peerCertificate().isNull();
             const auto request = QJsonDocument::fromJson(input->mid(split + 4, length)).object();
             QVERIFY(input->startsWith("POST /knightbus/session HTTP/1.1"));
-            QVERIFY(KnightBusTrust::validIdentity(request["exporter"].toObject()));
+            QCOMPARE(request["exporter"].toObject(), identity());
             QCOMPARE(request["usb_port"].toInt(), KnightBusTrust::UsbPort);
             QCOMPARE(request["control_port"].toInt(), KnightBusTrust::ControlPort);
             if (scenario == "timeout" || scenario == "cancel") {
@@ -180,7 +152,7 @@ public:
             if (scenario == "version")
                 result["version"] = 2;
             if (scenario == "identity")
-                result["importer"] = QJsonObject { { "certificate", "00" }, { "fingerprint", Peer } };
+                result["importer"] = QJsonObject { { "certificate", "00" }, { "fingerprint", identity()["fingerprint"] } };
             QByteArray body = scenario == "oversize" ? QByteArray(KnightBusTrust::MaxResponseBytes + 1, 'x')
                                                      : QJsonDocument(result).toJson();
             const QByteArray status = scenario == "unsupported" ? "404 Not Found"
@@ -301,7 +273,6 @@ class TestKnightBus : public QObject
 {
     Q_OBJECT
 private slots:
-    void initTestCase() { Peer = identity()["fingerprint"].toString(); }
     void inventoryInspectsWithoutCaptureAndCachesByIncarnation()
     {
         FakeControl control;
@@ -338,11 +309,11 @@ private slots:
     }
     void inventoryPropagatesServiceFailure()
     {
-        class BrokenControl : public KnightBusControl
+        class BrokenControl : public FakeControl
         {
         public:
-            void open(const QString&, const QString&) override { }
-            void close() override { }
+            void open(const QString&, const QString&) override {}
+            void close() override {}
             QJsonObject call(const QJsonObject&) override
             {
                 throw KnightBusError { 4, "Service unavailable" };
@@ -394,7 +365,9 @@ private slots:
         std::atomic<bool> cancelled { false };
         std::unique_ptr<QThread> worker(QThread::create([&] {
             try {
-                result = KnightBusTrust::exchange(host, identity(), [&] { return cancelled.load(); });
+                result = KnightBusTrust::exchange(
+                    host, identity(), [&] { return cancelled.load(); },
+                    [](const QJsonObject& value) { return value == identity(); });
             } catch (const KnightBusError& error) {
                 failure = error.message;
             }
@@ -452,141 +425,98 @@ private slots:
         QVERIFY(control.calls.isEmpty());
         QVERIFY(!session.active());
     }
-    void selectedDeviceOnlyAndStopRevokesItsOwnGrant()
+    void incompatibleLocalServiceDoesNotReserveTheRemoteImporter()
+    {
+        FakeControl control;
+        control.leases = false;
+        KnightBusSession session(control);
+        bool exchanged = false;
+        QVERIFY_EXCEPTION_THROWN(session.begin(
+                                     options(), QJsonArray { Physical },
+                                     [&](const QJsonObject&) {
+                                         exchanged = true;
+                                         return identity();
+                                     },
+                                     [] { return false; }),
+            KnightBusError);
+        QVERIFY(!exchanged);
+        QVERIFY(!control.opened);
+        QVERIFY(!control.calls.contains("begin_export"));
+    }
+    void selectedDevicesAndAuthenticatedPeerArePassedToActivity()
     {
         FakeControl control;
         KnightBusSession session(control);
         session.begin(options(), QJsonArray { Physical }, exchange, [] { return false; });
         QVERIFY(session.active());
-        QCOMPARE(control.calls.count("lease-grant"), 1);
+        QCOMPARE(control.lastActivity["operation"].toString(), QString("begin_export"));
+        QCOMPARE(control.lastActivity["peer"].toObject(), identity());
+        const auto selections = control.lastActivity["devices"].toArray();
+        QCOMPARE(selections.size(), 1);
+        QCOMPARE(selections[0].toObject(),
+            (QJsonObject { { "id", Physical["id"] }, { "vendor", Physical["vendor"] },
+                { "product", Physical["product"] } }));
+        QCOMPARE(control.lastActivity["usb"], options()["usb"]);
         session.renew();
+        QCOMPARE(control.lastActivity["operation"].toString(), QString("poll"));
         session.stop();
+        QCOMPARE(control.lastActivity["operation"].toString(), QString("stop"));
         QVERIFY(!session.active());
-        QCOMPARE(control.calls.count("release-grant"), 1);
-        QVERIFY(!control.calls.contains("unshare"));
-        QVERIFY(!control.calls.contains("shutdown"));
-        QVERIFY(!control.calls.contains("clear"));
         QVERIFY(!control.opened);
-    }
-    void automaticEnrollmentBeforeAnyGrant()
-    {
-        FakeControl control;
-        control.paired = false;
-        KnightBusSession session(control);
-        session.begin(options(), QJsonArray { Physical }, exchange, [] { return false; });
-        QVERIFY(control.calls.indexOf("pair") < control.calls.indexOf("lease-grant"));
-        QVERIFY(control.calls.contains("pair"));
         session.stop();
+        QCOMPARE(control.calls.count("stop"), 1);
     }
-    void invalidExchangeDoesNotEnrollOrGrant()
+    void cancelledSetupClosesSdkWithoutStartingActivity()
     {
         FakeControl control;
         KnightBusSession session(control);
-        QVERIFY_EXCEPTION_THROWN(
-            session.begin(
-                options(), QJsonArray { Physical },
-                [](const QJsonObject&) {
-                    return QJsonObject { { "fingerprint", QString(64, 'a') }, { "certificate", "bad" } };
-                },
-                [] { return false; }),
+        bool cancelled = false;
+        QVERIFY_EXCEPTION_THROWN(session.begin(
+                                     options(), QJsonArray { Physical },
+                                     [&](const QJsonObject&) {
+                                         cancelled = true;
+                                         return identity();
+                                     },
+                                     [&] { return cancelled; }),
             KnightBusError);
-        QVERIFY(!control.calls.contains("pair"));
-        QVERIFY(!control.calls.contains("lease-grant"));
+        QVERIFY(!control.calls.contains("begin_export"));
         QVERIFY(!control.opened);
     }
-    void rejection_data()
+    void cancellationDuringSdkSetupIsForwardedAndConnectionIsClosed()
     {
-        QTest::addColumn<QString>("scenario");
-        for (auto scenario : { "enrollment failure", "old service", "removed", "storage", "shared",
-                 "unavailable", "export failure", "grant failure", "replug during setup" }) {
-            QTest::newRow(scenario) << QString(scenario);
-        }
-    }
-    void rejection()
-    {
-        QFETCH(QString, scenario);
         FakeControl control;
-        control.paired = scenario != "enrollment failure";
-        if (scenario == "enrollment failure")
-            control.failOperation = "pair";
-        control.leases = scenario != "old service";
-        control.present = scenario != "removed";
-        control.storage = scenario == "storage";
-        control.shared = control.exported = scenario == "shared";
-        control.unavailable = scenario == "unavailable";
-        control.replugDuringSetup = scenario == "replug during setup";
-        if (scenario == "export failure")
-            control.failOperation = "export";
-        if (scenario == "grant failure")
-            control.failOperation = "lease-grant";
+        KnightBusSession session(control);
+        bool cancelled = false;
+        control.after = [&](const QString& op) {
+            if (op == "begin_export")
+                cancelled = true;
+        };
+        QVERIFY_EXCEPTION_THROWN(
+            session.begin(options(), QJsonArray { Physical }, exchange, [&] { return cancelled; }),
+            KnightBusError);
+        QCOMPARE(control.calls.count("begin_export"), 1);
+        QVERIFY(!control.opened);
+        QVERIFY(!session.active());
+    }
+    void failedSdkActivityClosesConnectionWithoutRawLeaseCommands()
+    {
+        FakeControl control;
+        control.failOperation = "begin_export";
         KnightBusSession session(control);
         QVERIFY_EXCEPTION_THROWN(
             session.begin(options(), QJsonArray { Physical }, exchange, [] { return false; }),
             KnightBusError);
-        QVERIFY(!session.active());
         QVERIFY(!control.opened);
-        QVERIFY(!control.calls.contains("unshare"));
-        if (scenario != "grant failure")
-            QVERIFY(!control.calls.contains("lease-grant"));
-        else
-            QVERIFY(control.calls.contains("release-grant")); // ambiguous response cleanup
-    }
-    void cancelledSetupRollsBackWithoutResurrectingSharing()
-    {
-        FakeControl control;
-        bool cancelled = false;
-        control.after = [&](const QString& op) {
-            if (op == "lease-grant")
-                cancelled = true;
-        };
-        KnightBusSession session(control);
-        QVERIFY_EXCEPTION_THROWN(
-            session.begin(options(), QJsonArray { Physical }, exchange, [&] { return cancelled; }),
-            KnightBusError);
         QVERIFY(!session.active());
-        QCOMPARE(control.calls.count("release-grant"), 1);
-        QCOMPARE(control.calls.count("renew-grant"), 0);
+        QVERIFY(!control.calls.contains("lease-grant"));
     }
-    void repeatStreamReusesAnIdleSelectedRuntime()
+    void rememberedSelectionMatchesPortAndModel()
     {
-        FakeControl control;
-        KnightBusSession session(control);
-        session.begin(options(), QJsonArray { Physical }, exchange, [] { return false; });
-        session.stop();
-        session.begin(options(), QJsonArray { Physical }, exchange, [] { return false; });
-        session.stop();
-        QCOMPARE(control.calls.count("export"), 1);
-        QCOMPARE(control.calls.count("lease-grant"), 2);
-        QCOMPARE(control.calls.count("release-grant"), 2);
-    }
-    void resumeRegistersFreshInstanceAndGrantAfterCaptureRelease()
-    {
-        FakeControl control;
-        KnightBusSession session(control);
-        session.begin(options(), QJsonArray { Physical }, exchange, [] { return false; });
-        session.stop();
-        control.exported = false;
-        control.physical["registry"] = "new-instance";
-        control.key["generation"] = "new-generation";
-        session.begin(options(), QJsonArray { Physical }, exchange, [] { return false; });
-        QVERIFY(session.active());
-        QCOMPARE(control.lastExport["registry"].toString(), QString("new-instance"));
-        QCOMPARE(control.inspected.last(), QString("new-instance"));
-        QCOMPARE(control.calls.count("export"), 2);
-        QCOMPARE(control.calls.count("lease-grant"), 2);
-        session.stop();
-        QVERIFY(!control.calls.contains("clear"));
-    }
-    void rememberedSelectionDoesNotGrantAnotherPortOrModel()
-    {
+        QVERIFY(sameSelectedDevice(Physical, Physical));
         for (const auto& field : { "id", "vendor", "product" }) {
-            FakeControl control;
-            control.physical[field] = field == QString("id") ? QJsonValue("another-port") : QJsonValue(999);
-            KnightBusSession session(control);
-            QVERIFY_EXCEPTION_THROWN(session.begin(options(), QJsonArray { Physical }, exchange,
-                                         [] { return false; }),
-                KnightBusError);
-            QVERIFY(!control.calls.contains("lease-grant"));
+            auto changed = Physical;
+            changed[field] = field == QString("id") ? QJsonValue("another-port") : QJsonValue(999);
+            QVERIFY(!sameSelectedDevice(Physical, changed));
         }
     }
     void missingSdkFailsWithoutAProcessCrash()
@@ -609,7 +539,7 @@ private slots:
         QVERIFY(info["epoch"].isString());
         const auto status = client.call(kbControl({ "host-status" }))["host"].toObject()["value"].toObject();
         QVERIFY(status["grant_leases"].toBool());
-        QVERIFY(KnightBusTrust::validIdentity(status));
+        QVERIFY(client.validIdentity(status));
         QCOMPARE(status["role"].toString(), QString("idle"));
         QVERIFY(client.call(kbControl({ "list" }))["devices"].toArray().isEmpty());
         QVERIFY(client.call(kbControl({ "sessions" }))["sessions"].toArray().isEmpty());

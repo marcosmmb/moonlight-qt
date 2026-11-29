@@ -585,5 +585,8 @@ DEFINES += VERSION_STR=\\\"$$cat(version.txt)\\\"
 !disable-knightbus {
     DEFINES += HAVE_KNIGHTBUS
     SOURCES += usb/knightbus.cpp
-    HEADERS += usb/knightbus.h
+    linux: LIBS += -ldl
+    HEADERS += usb/knightbus.h \
+        usb/sdk/knightbus.h \
+        usb/sdk/knightbus.hpp
 }

@@ -5,4 +5,7 @@ DEFINES += HAVE_KNIGHTBUS
 TEMPLATE = app
 TARGET = test-knightbus
 SOURCES += tst_knightbus.cpp
-HEADERS += ../knightbus.h
+HEADERS += ../knightbus.h ../sdk/knightbus.h ../sdk/knightbus.hpp
+
+# The runtime SDK wrapper uses libdl on Linux.
+linux: LIBS += -ldl
