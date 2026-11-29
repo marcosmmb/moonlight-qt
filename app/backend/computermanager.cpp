@@ -1,4 +1,5 @@
 #include "computermanager.h"
+#include "usb/knightbus.h"
 #include "boxartmanager.h"
 #include "nvhttp.h"
 #include "nvpairingmanager.h"
@@ -622,6 +623,16 @@ private:
                // Persist the newly pinned server certificate for this host
                m_ComputerManager->saveHost(m_Computer);
 
+               // Check host support now; polling will retry if this fails.
+               try {
+                   NvHTTP http(m_Computer);
+                   NvComputer refreshed(http, http.getServerInfo(NvHTTP::NvLogLevel::NVLL_NONE, true));
+                   if (refreshed.uuid == m_Computer->uuid) {
+                       m_Computer->update(refreshed);
+                   }
+               } catch (...) {
+                   qInfo() << "Host capability refresh deferred until next poll";
+               }
                emit pairingCompleted(m_Computer, nullptr);
                break;
            }
@@ -1010,6 +1021,22 @@ void ComputerManager::addNewHost(NvAddress address, bool mdns, QString name, NvA
 QString ComputerManager::generatePinString()
 {
     return QString::asprintf("%04u", QRandomGenerator::system()->bounded(10000));
+}
+
+// USB support on paired hosts.
+QVariantList ComputerManager::usbHosts()
+{
+    QVariantList hosts;
+    for (auto computer : getComputers()) {
+        QReadLocker lock(&computer->lock);
+        if (computer->pairState == NvComputer::PS_PAIRED && !computer->serverCert.isNull() &&
+                !computer->isNvidiaServerSoftware) {
+            hosts.append(QVariantMap{{"name", computer->name},
+                {"online", computer->state == NvComputer::CS_ONLINE},
+                {"usbSupported", computer->knightBusProtocolVersion == KnightBusCapability::ProtocolVersion}});
+        }
+    }
+    return hosts;
 }
 
 #include "computermanager.moc"

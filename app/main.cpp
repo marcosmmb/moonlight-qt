@@ -52,6 +52,9 @@
 #include "backend/computermanager.h"
 #include "backend/systemproperties.h"
 #include "streaming/session.h"
+#ifdef HAVE_KNIGHTBUS
+#include "usb/knightbus.h"
+#endif
 #include "settings/streamingpreferences.h"
 #include "gui/sdlgamepadkeynavigation.h"
 
@@ -939,6 +942,11 @@ int main(int argc, char *argv[])
     qputenv("SDL_VIDEO_WAYLAND_WMCLASS", "com.moonlight_stream.Moonlight");
     qputenv("SDL_VIDEO_X11_WMCLASS", "com.moonlight_stream.Moonlight");
 
+#ifdef HAVE_KNIGHTBUS
+    KnightBusManager knightBus;
+    QObject::connect(&app, &QCoreApplication::aboutToQuit, &knightBus, &KnightBusManager::streamStopped);
+#endif
+
     // Register our C++ types for QML
     qmlRegisterType<ComputerModel>("ComputerModel", 1, 0, "ComputerModel");
     qmlRegisterType<AppModel>("AppModel", 1, 0, "AppModel");
@@ -993,6 +1001,11 @@ int main(int argc, char *argv[])
     }
 
     QQmlApplicationEngine engine;
+#ifdef HAVE_KNIGHTBUS
+    engine.rootContext()->setContextProperty("usbSettings", &knightBus);
+#else
+    engine.rootContext()->setContextProperty("usbSettings", static_cast<QObject*>(nullptr));
+#endif
     QString initialView;
     bool hasGUI = true;
 

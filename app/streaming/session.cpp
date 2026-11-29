@@ -1,3 +1,7 @@
+#ifdef HAVE_KNIGHTBUS
+#include "usb/knightbus.h"
+#include "backend/identitymanager.h"
+#endif
 #include "session.h"
 #include "settings/streamingpreferences.h"
 #include "streaming/streamutils.h"
@@ -1254,7 +1258,12 @@ class DeferredSessionCleanupTask : public QRunnable
 {
 public:
     DeferredSessionCleanupTask(Session* session) :
-        m_Session(session) {}
+        m_Session(session) {
+#ifdef HAVE_KNIGHTBUS
+        // Stop USB access before other session cleanup.
+        if (auto usb = KnightBusManager::instance()) { usb->streamStopped(); }
+#endif
+    }
 
 private:
     virtual ~DeferredSessionCleanupTask() override
@@ -1729,6 +1738,17 @@ bool Session::startConnectionAsync()
         return false;
     }
 
+#ifdef HAVE_KNIGHTBUS
+    {
+        QReadLocker locker(&m_Computer->lock);
+        if (m_Computer->pairState == NvComputer::PS_PAIRED && !m_Computer->serverCert.isNull()) {
+            if (auto usb = KnightBusManager::instance()) {
+                usb->streamStarted(KnightBusHost{m_Computer->activeAddress.address(), m_Computer->activeHttpsPort,
+                    m_Computer->serverCert, IdentityManager::get()->getSslConfig(), m_Computer->knightBusProtocolVersion});
+            }
+        }
+    }
+#endif
     emit connectionStarted();
     return true;
 }
