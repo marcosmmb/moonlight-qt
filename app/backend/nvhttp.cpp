@@ -207,6 +207,7 @@ QString
 NvHTTP::getServerInfo(NvLogLevel logLevel, bool fastFail)
 {
     QString serverInfo;
+    m_ServerInfoOverHttps = false;
 
     // Check if we have a CA-trusted host or a pinned cert and HTTPS port for this host yet
     if ((m_PreferHttps || !m_ServerCert.isNull()) && httpsPort() != 0)
@@ -222,6 +223,7 @@ NvHTTP::getServerInfo(NvLogLevel logLevel, bool fastFail)
                                                 logLevel);
             // Throws if the request failed
             verifyResponseStatus(serverInfo);
+            m_ServerInfoOverHttps = true;
         }
         catch (const GfeHttpResponseException& e)
         {

@@ -162,6 +162,8 @@ public:
 
     QSslCertificate serverCert();
 
+    bool serverInfoOverHttps() const { return m_ServerInfoOverHttps; }
+
     uint16_t httpPort();
 
     uint16_t httpsPort();
@@ -221,4 +223,5 @@ private:
     QSslCertificate m_ServerCert;
     bool m_PreferHttps;
     bool m_UseTrueUid;
+    bool m_ServerInfoOverHttps = false;
 };
