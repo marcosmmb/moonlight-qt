@@ -1,22 +1,19 @@
 #include "knightbus.h"
+#include "sdk/knightbus.hpp"
 
 #include <QCoreApplication>
-#include <QCryptographicHash>
 #include <QDebug>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QEventLoop>
-#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QJsonDocument>
-#include <QLibrary>
 #include <QMap>
 #include <QNetworkAccessManager>
 #include <QNetworkProxy>
 #include <QNetworkReply>
 #include <QRandomGenerator>
-#include <QRegularExpression>
 #include <QSettings>
 #include <QSslKey>
 #include <QTimer>
@@ -26,55 +23,23 @@
 #include <memory>
 
 namespace {
-/*
-C declarations adapted from KnightBus:
-
-MIT License
-
-Copyright (c) 2026 KnightBus contributors
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-*/
 enum SdkStatus
 {
-    SdkInvalid = 1,
-    SdkInUse = 2,
-    SdkUnsupported = 3,
-    SdkUnavailable = 4,
-    SdkDenied = 5,
-    SdkNotFound = 6,
-    SdkVersion = 7,
-    SdkDeadline = 8,
-    SdkCancelled = 9,
-    SdkExhausted = 10,
-    SdkInternal = 11,
-    SdkCleanup = 12,
+    SdkInvalid = KB_INVALID,
+    SdkInUse = KB_STATE,
+    SdkUnsupported = KB_UNSUPPORTED,
+    SdkUnavailable = KB_UNAVAILABLE,
+    SdkDenied = KB_DENIED,
+    SdkNotFound = KB_NOT_FOUND,
+    SdkVersion = KB_VERSION,
+    SdkDeadline = KB_DEADLINE,
+    SdkCancelled = KB_CANCELLED,
+    SdkExhausted = KB_EXHAUSTED,
+    SdkInternal = KB_INTERNAL,
+    SdkCleanup = KB_CLEANUP,
 };
 
-struct KbHandle;
-struct KbBuffer;
-constexpr uint32_t KB_ABI_VERSION = 1;
-constexpr uint32_t KB_JSON_VERSION = 1;
-constexpr size_t KB_MAX_JSON = 256 * 1024;
 constexpr quint64 RequestTimeoutMs = 3000;
-// Stay below the daemon's 32 requests/sec management limit.
-constexpr unsigned long RequestSpacingMs = 40;
 
 // USB data stays in KnightBus.
 class KnightBusControl
@@ -84,6 +49,9 @@ public:
     virtual void open(const QString& library, const QString& endpoint) = 0;
     virtual QJsonObject call(const QJsonObject& request) = 0;
     virtual void close() = 0;
+    virtual bool validIdentity(const QJsonObject& identity) = 0;
+    virtual QJsonObject activity(const QJsonObject& request, const std::function<bool()>& cancelled = {})
+        = 0;
 };
 
 struct KnightBusError
@@ -100,22 +68,14 @@ public:
     QJsonObject call(const QJsonObject& request) override;
     void close() override;
     static QString errorText(int code);
+    bool validIdentity(const QJsonObject& identity) override;
+    QJsonObject activity(const QJsonObject& request, const std::function<bool()>& cancelled = {}) override;
 
 private:
-    QLibrary m_library;
-    KbHandle* m_handle = nullptr;
-    uint16_t (*m_open)(uint32_t, const uint8_t*, size_t, KbHandle**) = nullptr;
-    uint16_t (*m_call)(KbHandle*, uint32_t, const uint8_t*, size_t, uint64_t, KbBuffer**) = nullptr;
-    uint16_t (*m_close)(KbHandle*) = nullptr;
-    const uint8_t* (*m_data)(const KbBuffer*) = nullptr;
-    size_t (*m_size)(const KbBuffer*) = nullptr;
-    void (*m_free)(KbBuffer*) = nullptr;
+    knightbus::sdk::client m_client;
 };
 
-QString tr(const char* text)
-{
-    return QCoreApplication::translate("KnightBus", text);
-}
+QString tr(const char* text) { return QCoreApplication::translate("KnightBus", text); }
 
 void require(bool condition, int code, const QString& message = {})
 {
@@ -124,19 +84,11 @@ void require(bool condition, int code, const QString& message = {})
     }
 }
 
-void require(bool condition, const QString& message)
-{
-    require(condition, SdkDenied, message);
-}
+void require(bool condition, const QString& message) { require(condition, SdkDenied, message); }
 
 QJsonObject kbControl(const QStringList& args)
 {
     return { { "kind", "control" }, { "value", QJsonArray::fromStringList(args) } };
-}
-
-QJsonObject kbHost(const QJsonObject& request)
-{
-    return { { "kind", "host" }, { "value", request } };
 }
 
 QString KnightBusClient::errorText(int code)
@@ -167,81 +119,57 @@ QString KnightBusClient::errorText(int code)
     }
 }
 
-KnightBusClient::~KnightBusClient()
-{
-    close();
-}
+KnightBusClient::~KnightBusClient() { close(); }
 
 void KnightBusClient::open(const QString& library, const QString& endpoint)
 {
-    close();
-    if (!QFileInfo(library).isAbsolute() || endpoint.isEmpty()) {
-        throw KnightBusError { SdkInvalid, errorText(SdkInvalid) };
+    try {
+        m_client.open(
+            std::filesystem::u8path(library.toUtf8().toStdString()), endpoint.toUtf8().toStdString());
+    } catch (const knightbus::sdk::error& error) {
+        throw KnightBusError { error.code, errorText(error.code) };
     }
-    m_library.setFileName(library);
-    // Keep the SDK loaded while its thread-local cleanup may still run.
-    m_library.setLoadHints(QLibrary::PreventUnloadHint);
-    if (!m_library.load()) {
-        throw KnightBusError { SdkUnavailable,
-            QCoreApplication::translate("KnightBus", "KnightBus SDK could not be loaded from %1: %2")
-                .arg(library, m_library.errorString()) };
-    }
-    auto abi = reinterpret_cast<uint32_t (*)()>(m_library.resolve("kb_abi_version"));
-    auto json = reinterpret_cast<uint32_t (*)()>(m_library.resolve("kb_json_version"));
-    m_open = reinterpret_cast<decltype(m_open)>(m_library.resolve("kb_service_open"));
-    m_call = reinterpret_cast<decltype(m_call)>(m_library.resolve("kb_call_json"));
-    m_close = reinterpret_cast<decltype(m_close)>(m_library.resolve("kb_close"));
-    m_data = reinterpret_cast<decltype(m_data)>(m_library.resolve("kb_buffer_data"));
-    m_size = reinterpret_cast<decltype(m_size)>(m_library.resolve("kb_buffer_len"));
-    m_free = reinterpret_cast<decltype(m_free)>(m_library.resolve("kb_buffer_free"));
-    if (!abi || !json || !m_open || !m_call || !m_close || !m_data || !m_size || !m_free
-        || abi() != KB_ABI_VERSION || json() != KB_JSON_VERSION) {
-        throw KnightBusError { SdkVersion, errorText(SdkVersion) };
-    }
-    const auto bytes = endpoint.toUtf8();
-    int error = m_open(
-        KB_ABI_VERSION, reinterpret_cast<const uint8_t*>(bytes.constData()), size_t(bytes.size()), &m_handle);
-    if (error) {
-        throw KnightBusError { error, errorText(error) };
-    }
+}
+
+QJsonObject decodeResponse(const std::string& bytes)
+{
+    QJsonParseError parse;
+    const auto doc = QJsonDocument::fromJson(QByteArray::fromStdString(bytes), &parse);
+    require(parse.error == QJsonParseError::NoError && doc.isObject(), SdkInvalid);
+    return doc.object();
 }
 
 QJsonObject KnightBusClient::call(const QJsonObject& request)
 {
-    if (!m_handle) {
-        throw KnightBusError { SdkUnavailable, errorText(SdkUnavailable) };
+    try {
+        return decodeResponse(m_client.call(
+            QJsonDocument(request).toJson(QJsonDocument::Compact).toStdString(), RequestTimeoutMs));
+    } catch (const knightbus::sdk::error& error) {
+        throw KnightBusError { error.code, errorText(error.code) };
     }
-    QThread::msleep(RequestSpacingMs);
-    const auto bytes = QJsonDocument(request).toJson(QJsonDocument::Compact);
-    KbBuffer* buffer = nullptr;
-    int error = m_call(m_handle, KB_JSON_VERSION, reinterpret_cast<const uint8_t*>(bytes.constData()),
-        size_t(bytes.size()), RequestTimeoutMs, &buffer);
-    if (error) {
-        throw KnightBusError { error, errorText(error) };
-    }
-    const size_t length = m_size(buffer);
-    if (!buffer || length > KB_MAX_JSON || !m_data(buffer)) {
-        m_free(buffer);
-        throw KnightBusError { SdkInvalid, errorText(SdkInvalid) };
-    }
-    const QByteArray response(reinterpret_cast<const char*>(m_data(buffer)), int(length));
-    m_free(buffer);
-    QJsonParseError parse;
-    const auto doc = QJsonDocument::fromJson(response, &parse);
-    if (parse.error != QJsonParseError::NoError || !doc.isObject()) {
-        throw KnightBusError { SdkInvalid, errorText(SdkInvalid) };
-    }
-    return doc.object();
 }
 
-void KnightBusClient::close()
+QJsonObject KnightBusClient::activity(const QJsonObject& request, const std::function<bool()>& cancelled)
 {
-    if (m_handle) {
-        m_close(m_handle);
-        m_handle = nullptr;
+    try {
+        return decodeResponse(
+            m_client.activity(QJsonDocument(request).toJson(QJsonDocument::Compact).toStdString(),
+                RequestTimeoutMs, cancelled));
+    } catch (const knightbus::sdk::error& error) {
+        throw KnightBusError { error.code, errorText(error.code) };
     }
-    m_library.unload();
 }
+
+bool KnightBusClient::validIdentity(const QJsonObject& identity)
+{
+    try {
+        return m_client.valid_identity(QJsonDocument(identity).toJson(QJsonDocument::Compact).toStdString());
+    } catch (const knightbus::sdk::error& error) {
+        throw KnightBusError { error.code, errorText(error.code) };
+    }
+}
+
+void KnightBusClient::close() { m_client.close(); }
 
 // Inspect devices without capturing them.
 class KnightBusInventory
@@ -307,41 +235,26 @@ public:
     static constexpr int ControlPort = 3338;
     static constexpr int RequestTimeoutMs = 3000;
     static constexpr int MaxResponseBytes = 64 * 1024;
-    static constexpr int MaxCertificateBytes = 16 * 1024;
     static constexpr int NonceBytes = 32;
 
-    static QJsonObject exchange(
-        const KnightBusHost& host, const QJsonObject& identity, const std::function<bool()>& cancelled);
-    static bool validIdentity(const QJsonObject& identity);
+    using IdentityValidator = std::function<bool(const QJsonObject&)>;
+    static QJsonObject exchange(const KnightBusHost& host, const QJsonObject& identity,
+        const std::function<bool()>& cancelled, const IdentityValidator& validate);
 
 private:
-    static QJsonObject request(
-        const KnightBusHost& host, const QJsonObject& identity, const std::function<bool()>& cancelled);
+    static QJsonObject request(const KnightBusHost& host, const QJsonObject& identity,
+        const std::function<bool()>& cancelled, const IdentityValidator& validate);
 };
 
-bool KnightBusTrust::validIdentity(const QJsonObject& identity)
-{
-    const auto hex = identity["certificate"].toString();
-    if (hex.isEmpty() || hex.size() > MaxCertificateBytes * 2 || hex.size() % 2
-        || !QRegularExpression("^[0-9a-f]+$").match(hex).hasMatch()) {
-        return false;
-    }
-    const auto bytes = QByteArray::fromHex(hex.toLatin1());
-    const QSslCertificate cert(bytes, QSsl::Der);
-    return !cert.isNull() && cert.toDer() == bytes
-        && identity["fingerprint"].toString()
-        == QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
-}
-
-QJsonObject KnightBusTrust::exchange(
-    const KnightBusHost& host, const QJsonObject& identity, const std::function<bool()>& cancelled)
+QJsonObject KnightBusTrust::exchange(const KnightBusHost& host, const QJsonObject& identity,
+    const std::function<bool()>& cancelled, const IdentityValidator& validate)
 {
     require(host.protocolVersion == ProtocolVersion,
         tr("USB forwarding unavailable: this host does not support it."));
     require(!host.certificate.isNull() && !host.address.isEmpty() && host.httpsPort != 0
             && !host.clientIdentity.localCertificate().isNull() && !host.clientIdentity.privateKey().isNull(),
         tr("USB forwarding unavailable: the streaming host must be paired in Moonlight."));
-    require(validIdentity(identity), tr("KnightBus returned an invalid local identity."));
+    require(validate(identity), tr("KnightBus returned an invalid local identity."));
     require(!cancelled(), tr("USB setup cancelled."));
 
     // Network waits must not run other worker tasks during setup.
@@ -349,7 +262,7 @@ QJsonObject KnightBusTrust::exchange(
     std::exception_ptr failure;
     std::unique_ptr<QThread> network(QThread::create([&] {
         try {
-            result = request(host, identity, cancelled);
+            result = request(host, identity, cancelled, validate);
         } catch (...) {
             failure = std::current_exception();
         }
@@ -363,8 +276,8 @@ QJsonObject KnightBusTrust::exchange(
     return result;
 }
 
-QJsonObject KnightBusTrust::request(
-    const KnightBusHost& host, const QJsonObject& identity, const std::function<bool()>& cancelled)
+QJsonObject KnightBusTrust::request(const KnightBusHost& host, const QJsonObject& identity,
+    const std::function<bool()>& cancelled, const IdentityValidator& validate)
 {
     QNetworkAccessManager nam;
     nam.setProxy(QNetworkProxy::NoProxy);
@@ -445,7 +358,7 @@ QJsonObject KnightBusTrust::request(
     const auto document = QJsonDocument::fromJson(response);
     const auto object = document.object();
     require(object["version"].toInt() == ProtocolVersion && object["nonce"].toString() == nonceHex
-            && validIdentity(object["importer"].toObject()),
+            && validate(object["importer"].toObject()),
         tr("The host returned an invalid USB identity."));
     return object["importer"].toObject();
 }
@@ -458,42 +371,27 @@ bool sameSelectedDevice(const QJsonObject& selected, const QJsonObject& physical
         && selected["vendor"] == physical["vendor"] && selected["product"] == physical["product"];
 }
 
-// Runs on the USB worker thread.
+// Application policy and authenticated exchange stay here; KnightBus owns leases.
 class KnightBusSession
 {
 public:
-    static constexpr int MaxDevices = 8;
-    static constexpr int LeaseTtlMs = 15000;
+    static constexpr int MaxDevices = KB_MAX_ACTIVITY_DEVICES;
     static constexpr int RenewIntervalMs = 3000;
     explicit KnightBusSession(KnightBusControl& control)
         : m_control(control)
     {
     }
-
     using IdentityExchange = std::function<QJsonObject(const QJsonObject&)>;
     void begin(const QJsonObject& options, const QJsonArray& selected, const IdentityExchange& exchange,
         const std::function<bool()>& cancelled);
-    void renew();
+    void renew(const std::function<bool()>& cancelled = {});
     void stop();
-    bool active() const { return !m_grants.isEmpty(); }
+    bool active() const { return m_active; }
 
 private:
-    QStringList grantArgs(const QString& operation, const QJsonObject& key) const;
     KnightBusControl& m_control;
-    QJsonArray m_grants;
-    QString m_peer;
-    QString m_token;
-    QElapsedTimer m_lastRenewal;
+    bool m_active = false;
 };
-
-QStringList KnightBusSession::grantArgs(const QString& operation, const QJsonObject& key) const
-{
-    QStringList args { operation, key["id"].toString(), key["generation"].toString(), m_peer, m_token };
-    if (operation != "release-grant") {
-        args << QString::number(LeaseTtlMs);
-    }
-    return args;
-}
 
 void KnightBusSession::begin(const QJsonObject& options, const QJsonArray& selected,
     const IdentityExchange& exchange, const std::function<bool()>& cancelled)
@@ -502,121 +400,57 @@ void KnightBusSession::begin(const QJsonObject& options, const QJsonArray& selec
     if (!options["enabled"].toBool() || selected.isEmpty()) {
         return;
     }
-    auto checkCancelled = [&] { require(!cancelled(), SdkCancelled); };
-    checkCancelled();
+    require(!cancelled(), SdkCancelled);
     require(selected.size() <= MaxDevices, SdkInvalid, tr("Select up to eight USB devices."));
-    quint64 token;
-    do {
-        token = QRandomGenerator::system()->generate64();
-    } while (!token);
-    m_token = QString::number(token);
     m_control.open(options["library"].toString(), options["endpoint"].toString());
     try {
         const auto status
             = m_control.call(kbControl({ "host-status" }))["host"].toObject()["value"].toObject();
-        require(status["grant_leases"].toBool(), SdkVersion);
+        // Avoid reserving the remote importer when local prerequisites are missing.
+        // The SDK rechecks these conditions when creating the activity.
         require(status["exporter"].toBool(), SdkUnsupported);
+        require(status["grant_leases"].toBool(), SdkVersion);
         require(status["capture_ready"].toBool(), SdkDenied);
         require(status["role"].toString() != "importer", SdkInUse);
-        checkCancelled();
+        require(!cancelled(), SdkCancelled);
         const auto importer = exchange(status);
-        checkCancelled();
-        require(KnightBusTrust::validIdentity(importer), SdkDenied,
-            tr("The paired host returned an invalid KnightBus identity."));
-        m_peer = importer["fingerprint"].toString();
-        if (!status["peers"].toArray().contains(m_peer)) {
-            m_control.call(kbHost({ { "operation", "pair" }, { "certificate", importer["certificate"] },
-                { "fingerprint", m_peer } }));
+        require(!cancelled(), SdkCancelled);
+        QJsonArray devices;
+        for (const auto& value : selected) {
+            const auto device = value.toObject();
+            devices.append(QJsonObject {
+                { "id", device["id"] }, { "vendor", device["vendor"] }, { "product", device["product"] } });
         }
-        checkCancelled();
-        const auto physical = m_control.call(kbControl({ "physical" }))["host"].toObject()["value"].toArray();
-        for (const auto& choiceValue : selected) {
-            checkCancelled();
-            auto choice = choiceValue.toObject();
-            bool present = false;
-            for (const auto& deviceValue : physical) {
-                const auto device = deviceValue.toObject();
-                if (sameSelectedDevice(choice, device)) {
-                    choice = device;
-                    present = true;
-                    break;
-                }
-            }
-            require(present, SdkNotFound,
-                tr("A selected USB device is missing or changed. Check its USB port and selection in "
-                   "Settings."));
-            const auto inspect
-                = m_control.call(kbControl({ "physical-inspect", choice["registry"].toString() }));
-            require(!inspect["storage"].toBool(), SdkUnsupported,
-                tr("Storage forwarding requires a separate unmount and privacy-consent workflow. Use "
-                   "KnightBus directly for storage."));
-            const auto existing = m_control.call(kbControl({ "list" }))["devices"].toArray();
-            QJsonObject key;
-            for (const auto& value : existing) {
-                auto device = value.toObject();
-                if (device["key"].toObject()["id"] == choice["id"]) {
-                    key = device["key"].toObject();
-                    require(!device["busy"].toBool() && !device["shared"].toBool(), SdkInUse,
-                        tr("A selected device is already shared or imported. Release it in KnightBus before "
-                           "using stream-only sharing."));
-                }
-            }
-            checkCancelled();
-            if (key.isEmpty()) {
-                m_control.call(kbHost({ { "operation", "export" }, { "registry", choice["registry"] },
-                    { "usb", options["usb"] }, { "control", options["control"] }, { "capture", true },
-                    { "storage_unmounted", false }, { "announce", false } }));
-                const auto inventory = m_control.call(kbControl({ "list" }))["devices"].toArray();
-                for (const auto& value : inventory) {
-                    auto device = value.toObject();
-                    if (device["key"].toObject()["id"] == choice["id"]) {
-                        key = device["key"].toObject();
-                        break;
-                    }
-                }
-            }
-            require(!key.isEmpty(), SdkNotFound);
-            // Recheck the exact incarnation before granting; never replay a stale lease.
-            m_control.call(kbControl({ "physical-inspect", choice["registry"].toString() }));
-            checkCancelled();
-            // Track the grant before sending, in case its response is lost.
-            m_grants.append(key);
-            m_control.call(kbControl(grantArgs("lease-grant", key)));
-            checkCancelled();
-            // Keep earlier grants alive while adding more devices.
-            renew();
-        }
-        checkCancelled();
+        const auto result = m_control.activity(
+            { { "operation", "begin_export" }, { "peer", importer }, { "devices", devices },
+                { "usb", options["usb"] }, { "control", options["control"] } },
+            cancelled);
+        m_active = result["active"].toBool();
+        require(m_active, SdkInvalid);
+        require(!cancelled(), SdkCancelled);
     } catch (...) {
         stop();
         throw;
     }
 }
 
-void KnightBusSession::renew()
+void KnightBusSession::renew(const std::function<bool()>& cancelled)
 {
-    // After a long pause, stop instead of reviving expired grants.
-    if (m_lastRenewal.isValid()) {
-        require(m_lastRenewal.elapsed() < LeaseTtlMs, SdkDeadline);
+    if (m_active) {
+        m_control.activity({ { "operation", "poll" } }, cancelled);
     }
-    for (const auto& key : m_grants) {
-        m_control.call(kbControl(grantArgs("renew-grant", key.toObject())));
-    }
-    m_lastRenewal.restart();
 }
 
 void KnightBusSession::stop()
 {
-    // Release only our grants. If release fails, they expire on their own.
-    for (const auto& key : m_grants) {
+    if (m_active) {
         try {
-            m_control.call(kbControl(grantArgs("release-grant", key.toObject())));
+            m_control.activity({ { "operation", "stop" } });
         } catch (const KnightBusError&) {
-            break;
         }
     }
-    m_grants = {};
-    m_lastRenewal.invalidate();
+    m_active = false;
+    // The shared SDK also rolls back failed setup and attempts release on close.
     m_control.close();
 }
 
@@ -710,7 +544,8 @@ public:
             m_session.begin(
                 options, devices,
                 [&](const QJsonObject& identity) {
-                    return KnightBusTrust::exchange(host, identity, cancelled);
+                    return KnightBusTrust::exchange(host, identity, cancelled,
+                        [&](const QJsonObject& value) { return m_client.validIdentity(value); });
                 },
                 cancelled);
             m_activeGeneration = revision;
@@ -797,7 +632,7 @@ private:
             return;
         }
         try {
-            m_session.renew();
+            m_session.renew([&] { return m_generation.load() != m_activeGeneration; });
         } catch (const KnightBusError& error) {
             setStreamError(error.message);
             fail(error);
