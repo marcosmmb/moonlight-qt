@@ -591,10 +591,13 @@ public:
     {
         connect(this, &PendingPairingTask::pairingCompleted,
                 computerManager, &ComputerManager::pairingCompleted);
+        connect(this, &PendingPairingTask::computerStateChanged,
+                computerManager, &ComputerManager::handleComputerStateChanged);
     }
 
 signals:
     void pairingCompleted(NvComputer* computer, QString error);
+    void computerStateChanged(NvComputer* computer);
 
 private:
     void run()
@@ -627,8 +630,8 @@ private:
                try {
                    NvHTTP http(m_Computer);
                    NvComputer refreshed(http, http.getServerInfo(NvHTTP::NvLogLevel::NVLL_NONE, true));
-                   if (refreshed.uuid == m_Computer->uuid) {
-                       m_Computer->update(refreshed);
+                   if (refreshed.uuid == m_Computer->uuid && m_Computer->update(refreshed)) {
+                       emit computerStateChanged(m_Computer);
                    }
                } catch (...) {
                    qInfo() << "Host capability refresh deferred until next poll";
@@ -1027,7 +1030,8 @@ QString ComputerManager::generatePinString()
 QVariantList ComputerManager::usbHosts()
 {
     QVariantList hosts;
-    for (auto computer : getComputers()) {
+    QReadLocker hostsLock(&m_Lock);
+    for (auto computer : std::as_const(m_KnownHosts)) {
         QReadLocker lock(&computer->lock);
         if (computer->pairState == NvComputer::PS_PAIRED && !computer->serverCert.isNull() &&
                 !computer->isNvidiaServerSoftware) {

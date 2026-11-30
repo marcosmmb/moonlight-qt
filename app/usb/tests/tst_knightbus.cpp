@@ -2,6 +2,7 @@
 #include "../knightbus.cpp"
 #include <QQmlContext>
 #include <QSettings>
+#include <QSet>
 #include <QFile>
 #include <QSslKey>
 #include <QSslSocket>
@@ -541,6 +542,29 @@ private slots:
         QVERIFY(status["grant_leases"].toBool());
         QVERIFY(client.validIdentity(status));
         QCOMPARE(status["role"].toString(), QString("idle"));
+        // An eight-device request must reach device checks, not fail its lease budget.
+        // Use missing devices so this never captures hardware.
+        QJsonArray devices;
+        QSet<QString> ids;
+        if (status["exporter"].toBool()) {
+            const auto physical = client.call(kbControl({ "physical" }))["host"].toObject()["value"].toArray();
+            for (const auto& value : physical) {
+                ids.insert(value.toObject()["id"].toString());
+            }
+        }
+        for (quint64 id = 1; devices.size() < KnightBusSession::MaxDevices; ++id) {
+            if (!ids.contains(QString::number(id))) {
+                devices.append(QJsonObject { { "id", QString::number(id) }, { "vendor", 0 }, { "product", 0 } });
+            }
+        }
+        try {
+            client.activity({ { "operation", "begin_export" }, { "peer", identity() },
+                { "devices", devices }, { "usb", "127.0.0.1:3337" }, { "control", "127.0.0.1:3338" } });
+            QFAIL("Missing devices must not start forwarding");
+        } catch (const KnightBusError& error) {
+            QVERIFY2(error.code == SdkNotFound || error.code == SdkDenied || error.code == SdkUnsupported,
+                qPrintable(error.message));
+        }
         QVERIFY(client.call(kbControl({ "list" }))["devices"].toArray().isEmpty());
         QVERIFY(client.call(kbControl({ "sessions" }))["sessions"].toArray().isEmpty());
         client.close();
