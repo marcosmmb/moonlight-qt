@@ -40,6 +40,8 @@ enum SdkStatus
 };
 
 constexpr quint64 RequestTimeoutMs = 3000;
+// Leave time to renew all eight grants within their 15-second leases.
+constexpr quint64 ActivityTimeoutMs = 1000;
 
 // USB data stays in KnightBus.
 class KnightBusControl
@@ -154,7 +156,7 @@ QJsonObject KnightBusClient::activity(const QJsonObject& request, const std::fun
     try {
         return decodeResponse(
             m_client.activity(QJsonDocument(request).toJson(QJsonDocument::Compact).toStdString(),
-                RequestTimeoutMs, cancelled));
+                ActivityTimeoutMs, cancelled));
     } catch (const knightbus::sdk::error& error) {
         throw KnightBusError { error.code, errorText(error.code) };
     }

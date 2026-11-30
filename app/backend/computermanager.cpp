@@ -874,6 +874,9 @@ void ComputerManager::handlePairingCompleted(QSharedPointer<NvComputer> computer
     }
     m_ActivePairingAttempts.remove(computer->uuid);
 
+    if (error.isEmpty()) {
+        emit computerStateChanged(computer);
+    }
     emit pairingCompleted(computer, error);
 }
 
@@ -1569,7 +1572,8 @@ QString ComputerManager::generatePinString()
 QVariantList ComputerManager::usbHosts()
 {
     QVariantList hosts;
-    for (auto computer : getComputers()) {
+    QReadLocker hostsLock(&m_Lock);
+    for (auto computer : std::as_const(m_KnownHosts)) {
         QReadLocker lock(&computer->lock);
         if (computer->pairState == NvComputer::PS_PAIRED && !computer->serverCert.isNull() &&
                 !computer->isNvidiaServerSoftware) {
