@@ -87,6 +87,9 @@ public:
         CS_OFFLINE
     };
 
+    // Refreshed from serverinfo; not saved to disk.
+    int knightBusProtocolVersion = 0;
+
     // Ephemeral traits
     ComputerState state;
     PairState pairState;

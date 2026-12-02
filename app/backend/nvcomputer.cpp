@@ -1,4 +1,5 @@
 #include "nvcomputer.h"
+#include "usb/knightbus.h"
 #include "nvapp.h"
 #include "settings/compatfetcher.h"
 
@@ -203,6 +204,10 @@ NvComputer::NvComputer(NvHTTP& http, QString serverInfo)
 
     this->pairState = NvHTTP::getXmlString(serverInfo, "PairStatus") == "1" ?
                 PS_PAIRED : PS_NOT_PAIRED;
+    // Trust capability reports only from the paired host over HTTPS.
+    knightBusProtocolVersion = KnightBusCapability::negotiatedVersion(
+        NvHTTP::getXmlString(serverInfo, "KnightBusProtocolVersion"), http.serverInfoOverHttps(),
+        !serverCert.isNull(), pairState == PS_PAIRED, isNvidiaServerSoftware);
     this->currentGameId = NvHTTP::getCurrentGame(serverInfo);
     this->appVersion = NvHTTP::getXmlString(serverInfo, "appversion");
     this->gfeVersion = NvHTTP::getXmlString(serverInfo, "GfeVersion");
@@ -559,6 +564,7 @@ bool NvComputer::update(const NvComputer& that)
     ASSIGN_IF_CHANGED(activeHttpsPort);
     ASSIGN_IF_CHANGED(externalPort);
     ASSIGN_IF_CHANGED(pairState);
+    ASSIGN_IF_CHANGED(knightBusProtocolVersion);
     ASSIGN_IF_CHANGED(serverCodecModeSupport);
     ASSIGN_IF_CHANGED(currentGameId);
     ASSIGN_IF_CHANGED(activeAddress);

@@ -580,3 +580,13 @@ macx {
 
 VERSION = "$$cat(version.txt)"
 DEFINES += VERSION_STR=\\\"$$cat(version.txt)\\\"
+
+# Load KnightBus at runtime unless CONFIG+=disable-knightbus is set.
+!disable-knightbus {
+    DEFINES += HAVE_KNIGHTBUS
+    SOURCES += usb/knightbus.cpp
+    linux: LIBS += -ldl
+    HEADERS += usb/knightbus.h \
+        usb/sdk/knightbus.h \
+        usb/sdk/knightbus.hpp
+}

@@ -150,6 +150,8 @@ public:
 
     QSslCertificate serverCert();
 
+    bool serverInfoOverHttps() const { return m_ServerInfoOverHttps; }
+
     uint16_t httpPort();
 
     uint16_t httpsPort();
@@ -199,4 +201,5 @@ private:
     QNetworkAccessManager* m_Nam;
     QSslCertificate m_ServerCert;
     bool m_UseTrueUid;
+    bool m_ServerInfoOverHttps = false;
 };

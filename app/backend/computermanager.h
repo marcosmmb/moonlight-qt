@@ -237,6 +237,8 @@ public:
 
     QVector<NvComputer*> getComputers();
 
+    Q_INVOKABLE QVariantList usbHosts();
+
     // computer is deleted inside this call
     void deleteHost(NvComputer* computer);
 
