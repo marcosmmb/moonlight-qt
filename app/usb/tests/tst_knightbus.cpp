@@ -94,7 +94,8 @@ public:
             return { { "host",
                 QJsonObject { { "value",
                     QJsonObject { { "exporter", true }, { "capture_ready", true }, { "grant_leases", leases },
-                        { "role", "idle" } } } } } };
+                        { "role", "idle" }, { "certificate", identity()["certificate"] },
+                        { "fingerprint", identity()["fingerprint"] } } } } } };
         if (op == "physical")
             return { { "host", QJsonObject { { "value", QJsonArray { Physical } } } } };
         if (op == "physical-inspect") {
@@ -444,6 +445,21 @@ private slots:
         QVERIFY(!control.opened);
         QVERIFY(!control.calls.contains("begin_export"));
     }
+    void identityExchangeExcludesLocalHostStatusFields()
+    {
+        FakeControl control;
+        KnightBusSession session(control);
+        QJsonObject sentIdentity;
+        session.begin(options(), QJsonArray { Physical },
+            [&](const QJsonObject& value) {
+                sentIdentity = value;
+                return identity();
+            },
+            [] { return false; });
+        QCOMPARE(sentIdentity, identity());
+        QVERIFY(control.validIdentity(sentIdentity));
+        session.stop();
+    }
     void selectedDevicesAndAuthenticatedPeerArePassedToActivity()
     {
         FakeControl control;
@@ -540,7 +556,10 @@ private slots:
         QVERIFY(info["epoch"].isString());
         const auto status = client.call(kbControl({ "host-status" }))["host"].toObject()["value"].toObject();
         QVERIFY(status["grant_leases"].toBool());
-        QVERIFY(client.validIdentity(status));
+        const QJsonObject localIdentity {
+            { "certificate", status["certificate"] }, { "fingerprint", status["fingerprint"] } };
+        QVERIFY(client.validIdentity(localIdentity));
+        QVERIFY(!client.validIdentity(status));
         QCOMPARE(status["role"].toString(), QString("idle"));
         // An eight-device request must reach device checks, not fail its lease budget.
         // Use missing devices so this never captures hardware.

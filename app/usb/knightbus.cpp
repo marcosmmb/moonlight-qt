@@ -415,7 +415,10 @@ void KnightBusSession::begin(const QJsonObject& options, const QJsonArray& selec
         require(status["capture_ready"].toBool(), SdkDenied);
         require(status["role"].toString() != "importer", SdkInUse);
         require(!cancelled(), SdkCancelled);
-        const auto importer = exchange(status);
+        // The identity API accepts only these two fields, not host capabilities.
+        const QJsonObject identity {
+            { "certificate", status["certificate"] }, { "fingerprint", status["fingerprint"] } };
+        const auto importer = exchange(identity);
         require(!cancelled(), SdkCancelled);
         QJsonArray devices;
         for (const auto& value : selected) {
