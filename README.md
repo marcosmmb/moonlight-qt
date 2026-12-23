@@ -42,6 +42,27 @@ Hosting for Moonlight's Debian and L4T package repositories is graciously provid
 
 ## Building
 
+### Optional USB passthrough
+
+On macOS (Apple Silicon or Intel), Windows x64 and Linux x64, qmake uses Python 3
+to download the [KnightBus v0.2.0-rc.1 SDK](https://github.com/marcosmmb/knightbus/releases/tag/v0.2.0-rc.1).
+The build verifies the pinned SHA-256 before extraction and packages the runtime
+library and notices. Universal Mac builds use both architecture archives.
+Use `CONFIG+=disable-knightbus` to build without USB support or network access
+for this dependency. Other architectures skip it automatically.
+
+For a local single-architecture build, set the `KNIGHTBUS_SDK_DIR` environment
+variable to an extracted SDK directory containing `include/`, `lib/`,
+`release.json` and `SHA256SUMS`, then rerun qmake. Use a fresh build directory
+when switching SDKs.
+
+USB forwarding requires a separately installed compatible KnightBus service.
+See [service installation and native permissions](https://github.com/marcosmmb/knightbus/blob/v0.2.0-rc.1/docs/releases.md).
+The ad-hoc Mac release cannot install the privileged USB helper. Ordinary
+streaming works without the service. The Linux SDK targets Ubuntu 24.04
+(glibc 2.39). For older Linux systems, build a compatible SDK locally or
+disable the USB integration.
+
 ### Windows Build Requirements
 * Qt 6.11 SDK or later (earlier versions may work but are not officially supported)
 * [Visual Studio 2026](https://visualstudio.microsoft.com/downloads/) (Community edition is fine)

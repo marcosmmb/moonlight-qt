@@ -536,6 +536,23 @@ private slots:
             QVERIFY(!sameSelectedDevice(Physical, changed));
         }
     }
+    void locatesPrivateRuntimeAndSharedService()
+    {
+        const auto settings = localOptions();
+        const auto directory = QCoreApplication::applicationDirPath();
+#ifdef Q_OS_MACOS
+        QCOMPARE(settings["library"].toString(), QDir::cleanPath(directory + "/../Frameworks/libknightbus.dylib"));
+        QCOMPARE(settings["endpoint"].toString(), QString("/var/run/knightbus/control"));
+#elif defined(Q_OS_WIN)
+        QCOMPARE(settings["library"].toString(), directory + "/knightbus.dll");
+        QCOMPARE(settings["endpoint"].toString(), QString(R"(\\.\pipe\knightbus-control)"));
+#else
+        QCOMPARE(settings["library"].toString(), directory + "/libknightbus.so");
+        QCOMPARE(settings["endpoint"].toString(),
+            QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation) + "/knightbus/control");
+#endif
+    }
+
     void missingSdkFailsWithoutAProcessCrash()
     {
         KnightBusClient client;
@@ -552,7 +569,7 @@ private slots:
         KnightBusClient client;
         client.open(library, endpoint);
         const auto info = client.call(kbControl({ "info" }));
-        QCOMPARE(info["version"].toInt(), 5);
+        QCOMPARE(info["version"].toInt(), int(KB_CONTROL_VERSION));
         QVERIFY(info["epoch"].isString());
         const auto status = client.call(kbControl({ "host-status" }))["host"].toObject()["value"].toObject();
         QVERIFY(status["grant_leases"].toBool());

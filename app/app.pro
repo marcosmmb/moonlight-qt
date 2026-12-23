@@ -594,12 +594,28 @@ macx {
 VERSION = "$$cat(version.txt)"
 DEFINES += VERSION_STR=\\\"$$cat(version.txt)\\\"
 
-# Load KnightBus at runtime unless CONFIG+=disable-knightbus is set.
-!disable-knightbus {
-    DEFINES += HAVE_KNIGHTBUS
+!disable-knightbus: include(usb/knightbus.pri)
+!isEmpty(KB_PLATFORMS) {
     SOURCES += usb/knightbus.cpp
-    linux: LIBS += -ldl
-    HEADERS += usb/knightbus.h \
-        usb/sdk/knightbus.h \
-        usb/sdk/knightbus.hpp
+    HEADERS += usb/knightbus.h
+    macx {
+        KB_LIBRARY.files = $$KB_SDK/lib/libknightbus.dylib
+        KB_LIBRARY.path = Contents/Frameworks
+        KB_NOTICES.files = $$KB_SDK/KnightBus
+        KB_NOTICES.path = Contents/Resources
+        QMAKE_BUNDLE_DATA += KB_LIBRARY KB_NOTICES
+    } else:win32 {
+        CONFIG(debug, debug|release): KB_BIN = debug
+        else: KB_BIN = release
+        QMAKE_POST_LINK += $$QMAKE_COPY_FILE $$shell_quote($$shell_path($$KB_SDK/lib/knightbus.dll)) $$KB_BIN
+        PRE_TARGETDEPS += $$KB_SDK/lib/knightbus.dll
+    } else:linux {
+        KB_LIBRARY.files = $$KB_SDK/lib/libknightbus.so
+        KB_LIBRARY.path = $$target.path
+        KB_NOTICES.files = $$KB_SDK/KnightBus
+        KB_NOTICES.path = $$PREFIX/$$DATADIR/doc/moonlight
+        INSTALLS += KB_LIBRARY KB_NOTICES
+        QMAKE_POST_LINK += $$QMAKE_COPY_FILE $$shell_quote($$KB_LIBRARY.files) .
+        PRE_TARGETDEPS += $$KB_LIBRARY.files
+    }
 }

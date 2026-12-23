@@ -1,5 +1,5 @@
 #include "knightbus.h"
-#include "sdk/knightbus.hpp"
+#include <knightbus.hpp>
 
 #include <QCoreApplication>
 #include <QDebug>
@@ -16,6 +16,7 @@
 #include <QRandomGenerator>
 #include <QSettings>
 #include <QSslKey>
+#include <QStandardPaths>
 #include <QTimer>
 #include <cstdint>
 #include <exception>
@@ -488,7 +489,7 @@ QJsonObject localOptions()
     options["endpoint"] = "\\\\.\\pipe\\knightbus-control";
 #else
     options["library"] = QCoreApplication::applicationDirPath() + "/libknightbus.so";
-    options["endpoint"] = "/run/knightbus/control";
+    options["endpoint"] = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation) + "/knightbus/control";
 #endif
     options["usb"] = QString("0.0.0.0:%1").arg(KnightBusTrust::UsbPort);
     options["control"] = QString("0.0.0.0:%1").arg(KnightBusTrust::ControlPort);
