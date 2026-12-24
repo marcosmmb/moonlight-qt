@@ -595,25 +595,34 @@ VERSION = "$$cat(version.txt)"
 DEFINES += VERSION_STR=\\\"$$cat(version.txt)\\\"
 
 !disable-knightbus: include(usb/knightbus.pri)
-!isEmpty(KB_PLATFORMS) {
-    macx {
-        KB_LIBRARY.files = $$KB_SDK/lib/libknightbus.dylib
-        KB_LIBRARY.path = Contents/Frameworks
+!isEmpty(KB_LIBRARY) {
+    # Private SDKs travel with the application. A pkg-config SDK stays system-managed.
+    KB_RUNTIME.files = $$KB_LIBRARY
+    exists($$KB_SDK/KnightBus) {
         KB_NOTICES.files = $$KB_SDK/KnightBus
+    } else {
+        KB_NOTICES.files = $$KB_SDK/LICENSE $$KB_SDK/THIRD-PARTY-NOTICES.txt \
+                           $$KB_SDK/dependency-licenses.json $$KB_SDK/release.json $$KB_SDK/licenses
+        for(file, KB_NOTICES.files) {
+            !exists($$file): error("Incomplete KnightBus SDK, missing $$file")
+        }
+        exists($$KB_SDK/sources): KB_NOTICES.files += $$KB_SDK/sources
+    }
+    macx {
+        KB_RUNTIME.path = Contents/Frameworks
         KB_NOTICES.path = Contents/Resources
-        QMAKE_BUNDLE_DATA += KB_LIBRARY KB_NOTICES
+        !exists($$KB_SDK/KnightBus): KB_NOTICES.path = Contents/Resources/KnightBus
+        QMAKE_BUNDLE_DATA += KB_RUNTIME KB_NOTICES
     } else:win32 {
         CONFIG(debug, debug|release): KB_BIN = debug
         else: KB_BIN = release
-        QMAKE_POST_LINK += $$QMAKE_COPY_FILE $$shell_quote($$shell_path($$KB_SDK/lib/knightbus.dll)) $$KB_BIN
-        PRE_TARGETDEPS += $$KB_SDK/lib/knightbus.dll
+        QMAKE_POST_LINK += $$QMAKE_COPY_FILE $$shell_quote($$shell_path($$KB_LIBRARY)) $$KB_BIN
+        PRE_TARGETDEPS += $$KB_LIBRARY
     } else:linux {
-        KB_LIBRARY.files = $$KB_SDK/lib/libknightbus.so
-        KB_LIBRARY.path = $$target.path
-        KB_NOTICES.files = $$KB_SDK/KnightBus
-        KB_NOTICES.path = $$PREFIX/$$DATADIR/doc/moonlight
-        INSTALLS += KB_LIBRARY KB_NOTICES
-        QMAKE_POST_LINK += $$QMAKE_COPY_FILE $$shell_quote($$KB_LIBRARY.files) .
-        PRE_TARGETDEPS += $$KB_LIBRARY.files
+        KB_RUNTIME.path = $$target.path
+        KB_NOTICES.path = $$PREFIX/$$DATADIR/doc/moonlight/KnightBus
+        INSTALLS += KB_RUNTIME KB_NOTICES
+        QMAKE_POST_LINK += $$QMAKE_COPY_FILE $$shell_quote($$KB_LIBRARY) .
+        PRE_TARGETDEPS += $$KB_LIBRARY
     }
 }

@@ -44,26 +44,28 @@ Hosting for Moonlight's Debian and L4T package repositories is graciously provid
 
 ### Optional USB passthrough
 
-The [KnightBus v0.2.0-rc.1 SDK](https://github.com/marcosmmb/knightbus/releases/tag/v0.2.0-rc.1)
-ships separately from Moonlight's prebuilt dependencies. On macOS (Apple Silicon
-or Intel), Windows x64 and Linux x64, qmake runs `setup-deps.py knightbus` with
-Python 3 to fetch the SDK for the target architecture into the build directory.
-The build verifies the pinned SHA-256 before extraction and packages the runtime
-library and notices. Universal Mac builds use both architecture archives.
-Use `CONFIG+=disable-knightbus` to build without USB support or network access
-for this dependency. Other architectures skip it automatically.
+Moonlight enables USB passthrough when qmake finds the KnightBus SDK.
+Configuration works offline. Use `CONFIG+=disable-knightbus` to skip detection.
+Use a fresh build directory when changing SDKs or disabling USB support.
 
-For a local single-architecture build, set the `KNIGHTBUS_SDK_DIR` environment
-variable to an extracted SDK directory containing `include/`, `lib/`,
-`release.json` and `SHA256SUMS`, then rerun qmake. Use a fresh build directory
-when switching SDKs.
+- **macOS and Windows x64** use `libs/mac/knightbus` and `libs/windows/knightbus`
+  from the dependency archives. The upstream v27 archives predate KnightBus.
+  Until a new archive is available, run the regular dependency setup, then stage
+  the SDK with [moonlight-qt-deps](https://github.com/marcosmmb/moonlight-qt-deps)
+  and set `KNIGHTBUS_SDK_DIR` to the absolute path of its `output/knightbus`
+  directory. Universal Mac builds need both library architectures.
+- **Desktop Linux** uses `pkg-config`. For an SDK installed outside the default
+  search path, add its `lib/pkgconfig` directory to `PKG_CONFIG_PATH`.
+  Moonlight loads the library from that installation on demand.
+- **Private builds** can set `KNIGHTBUS_SDK_DIR` to an extracted
+  [KnightBus SDK](https://github.com/marcosmmb/knightbus/releases/tag/v0.2.0-rc.1)
+  for the target architecture. This overrides detection and bundles the runtime
+  and notices. The published Linux rc.1 SDK requires Ubuntu 24.04 or equivalent.
+  AppImage CI builds the pinned SDK from source on Ubuntu 22.04 instead.
 
-USB forwarding requires a separately installed compatible KnightBus service.
-See [service installation and native permissions](https://github.com/marcosmmb/knightbus/blob/v0.2.0-rc.1/docs/releases.md).
-The ad-hoc Mac release cannot install the privileged USB helper. Ordinary
-streaming works without the service. The Linux SDK targets Ubuntu 24.04
-(glibc 2.39). For older Linux systems, build a compatible SDK locally or
-disable the USB integration.
+USB forwarding requires a separately installed service with a matching control
+protocol. See [service installation and native permissions](https://github.com/marcosmmb/knightbus/blob/v0.2.0-rc.1/docs/releases.md).
+Ordinary streaming works without the service.
 
 To run the USB tests, build `app/usb/tests/knightbus.pro` with qmake in a
 separate build directory and run `test-knightbus` there. The optional live-service

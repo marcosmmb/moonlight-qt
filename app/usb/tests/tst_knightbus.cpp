@@ -56,7 +56,7 @@ private slots:
     void cancelAfterExchange();
     void cancelDuringExport();
     void failedExportClosesConnection();
-    void locatesPrivateRuntimeAndSharedService();
+    void locatesRuntimeAndSharedService();
     void missingSdkFailsWithoutAProcessCrash();
     void liveServiceUsesTheRealSdk();
 
@@ -487,18 +487,22 @@ void TestKnightBus::failedExportClosesConnection()
 
 // SDK loading and live service --------------------------------------------
 
-void TestKnightBus::locatesPrivateRuntimeAndSharedService()
+void TestKnightBus::locatesRuntimeAndSharedService()
 {
     const auto settings = localOptions();
-    const auto directory = QCoreApplication::applicationDirPath();
 #ifdef Q_OS_MACOS
-    QCOMPARE(settings.library, QDir::cleanPath(directory + "/../Frameworks/libknightbus.dylib"));
+    QCOMPARE(settings.library, QDir::cleanPath(QCoreApplication::applicationDirPath() + "/../Frameworks/libknightbus.dylib"));
     QCOMPARE(settings.endpoint, QString("/var/run/knightbus/control"));
 #elif defined(Q_OS_WIN)
-    QCOMPARE(settings.library, directory + "/knightbus.dll");
+    QCOMPARE(settings.library, QCoreApplication::applicationDirPath() + "/knightbus.dll");
     QCOMPARE(settings.endpoint, QString(R"(\\.\pipe\knightbus-control)"));
 #else
-    QCOMPARE(settings.library, directory + "/libknightbus.so");
+#ifdef KNIGHTBUS_SYSTEM_LIBRARY
+    QCOMPARE(settings.library, QString::fromUtf8(KNIGHTBUS_SYSTEM_LIBRARY));
+    QVERIFY(QDir::isAbsolutePath(settings.library));
+#else
+    QCOMPARE(settings.library, QCoreApplication::applicationDirPath() + "/libknightbus.so");
+#endif
     QCOMPARE(settings.endpoint,
         QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation) + "/knightbus/control");
 #endif

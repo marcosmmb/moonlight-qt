@@ -98,15 +98,19 @@ template <typename Operation> auto sdkCall(Operation operation)
 
 Options localOptions()
 {
-    const auto directory = QCoreApplication::applicationDirPath();
     const bool enabled = QSettings().value("usb/enabled", false).toBool();
 #ifdef Q_OS_MACOS
-    return {enabled, QDir::cleanPath(directory + "/../Frameworks/libknightbus.dylib"),
+    return {enabled, QDir::cleanPath(QCoreApplication::applicationDirPath() + "/../Frameworks/libknightbus.dylib"),
         "/var/run/knightbus/control"};
 #elif defined(Q_OS_WIN)
-    return {enabled, directory + "/knightbus.dll", R"(\\.\pipe\knightbus-control)"};
+    return {enabled, QCoreApplication::applicationDirPath() + "/knightbus.dll", R"(\\.\pipe\knightbus-control)"};
 #else
-    return {enabled, directory + "/libknightbus.so",
+#ifdef KNIGHTBUS_SYSTEM_LIBRARY
+    const QString library = QString::fromUtf8(KNIGHTBUS_SYSTEM_LIBRARY);
+#else
+    const auto library = QCoreApplication::applicationDirPath() + "/libknightbus.so";
+#endif
+    return {enabled, library,
         QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation) + "/knightbus/control"};
 #endif
 }
