@@ -6,4 +6,3 @@ isEmpty(KB_PLATFORMS): error("No KnightBus SDK for this test target")
 TEMPLATE = app
 TARGET = test-knightbus
 SOURCES += tst_knightbus.cpp
-HEADERS += ../knightbus.h

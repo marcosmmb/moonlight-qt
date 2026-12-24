@@ -13,13 +13,15 @@ macx {
 !isEmpty(KB_PLATFORMS) {
     KB_PYTHON = python3
     win32: KB_PYTHON = python
-    KB_SETUP = $$PWD/../../scripts/knightbus_sdk.py
+    KB_SETUP = $$PWD/../../setup-deps.py
     KB_SDK = $$OUT_PWD/knightbus-sdk
-    !system($$KB_PYTHON $$system_quote($$system_path($$KB_SETUP)) $$system_quote($$system_path($$KB_SDK)) $$KB_PLATFORMS) {
+    !system($$KB_PYTHON $$system_quote($$system_path($$KB_SETUP)) knightbus $$system_quote($$system_path($$KB_SDK)) $$KB_PLATFORMS) {
         error("Failed to prepare the KnightBus SDK. See the build instructions or use CONFIG+=disable-knightbus.")
     }
     QMAKE_INTERNAL_INCLUDED_FILES += $$KB_SETUP
     INCLUDEPATH += $$KB_SDK/include
     DEFINES += HAVE_KNIGHTBUS
+    SOURCES += $$PWD/knightbus.cpp
+    HEADERS += $$PWD/knightbus.h $$PWD/knightbus_p.h
     linux: LIBS += -ldl
 }

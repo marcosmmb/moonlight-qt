@@ -1,25 +1,85 @@
-// Test private helpers without adding them to the public header.
-#include "../knightbus.cpp"
-#include <QQmlContext>
-#include <QSettings>
-#include <QSet>
-#include <QFile>
-#include <QSslKey>
-#include <QSslSocket>
-#include <QTcpServer>
-#include <QJsonDocument>
-#include <QCryptographicHash>
-#include <QTemporaryDir>
+#include "../knightbus_p.h"
 
-#include <QtTest>
-#include <QQmlEngine>
+#include <QCryptographicHash>
+#include <QDir>
+#include <QFile>
+#include <QJsonDocument>
 #include <QQmlComponent>
+#include <QQmlContext>
+#include <QQmlEngine>
+#include <QQuickItem>
 #include <QQuickStyle>
 #include <QQuickWindow>
-#include <QQuickItem>
+#include <QSettings>
+#include <QSslKey>
+#include <QSslSocket>
+#include <QStandardPaths>
+#include <QTcpServer>
+#include <QTemporaryDir>
+#include <QtTest>
+#include <memory>
 
-namespace {
-QByteArray fixture(const char* name)
+// Qt 5 and older Qt 6 releases use the reversed argument order.
+#ifndef QVERIFY_THROWS_EXCEPTION
+#define QVERIFY_THROWS_EXCEPTION(type, expression) QVERIFY_EXCEPTION_THROWN(expression, type)
+#endif
+
+using namespace KnightBus;
+
+class TestKnightBus : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void initTestCase();
+
+    // Discovery and consent
+    void inspectionCacheFollowsDeviceLifetime();
+    void storageIsNeverSelectable();
+    void inspectionRetriesDeviceErrors_data();
+    void inspectionRetriesDeviceErrors();
+    void inspectionRejectsMalformedReply();
+    void inventoryPropagatesServiceFailure();
+    void rememberedSelectionMatchesPortAndModel();
+    void oldSettingsDoNotGrantConsent();
+    void unsupportedHostSkipsService();
+
+    // Exporter lifecycle
+    void disabledDoesNotContactService();
+    void emptySelectionDoesNotContactService();
+    void tooManyDevicesRejectedBeforeSetup();
+    void localPrerequisites_data();
+    void localPrerequisites();
+    void exchangeSendsOnlyPublicIdentity();
+    void exportUsesSelectedDevicesAndAuthenticatedPeer();
+    void renewAndStopAreIdempotentAfterStop();
+    void cancelAfterExchange();
+    void cancelDuringExport();
+    void failedExportClosesConnection();
+    void locatesPrivateRuntimeAndSharedService();
+    void missingSdkFailsWithoutAProcessCrash();
+    void liveServiceUsesTheRealSdk();
+
+    // Paired HTTPS exchange
+    void capabilityRequiresPairedHttpsAndKnownVersion();
+    void pairedHttpsExchange_data();
+    void pairedHttpsExchange();
+
+    // Settings UI
+    void noServiceHidesSettings();
+    void forwardingStartsDisabled();
+    void multiSelectWithMouseAndKeyboard();
+    void unavailableSelectionCanBeRemoved();
+    void inventoryMessages();
+};
+
+// Shared fixtures ---------------------------------------------------------
+
+// Treat device IDs as strings, including values larger than a JSON double can represent.
+static const QJsonObject Joystick {{"id", "9007199254740993"}, {"registry", "18446744073709551615"},
+    {"name", "Test joystick"}, {"vendor", 123}, {"product", 456}, {"selectable", true}};
+
+static QByteArray fixture(const char* name)
 {
     QFile file(QFINDTESTDATA(QString("data/") + name));
     if (!file.open(QIODevice::ReadOnly)) {
@@ -27,152 +87,18 @@ QByteArray fixture(const char* name)
     }
     return file.readAll();
 }
-QJsonObject identity()
+
+static QJsonObject identity()
 {
     const QSslCertificate cert(fixture("cert.pem"));
-    return { { "certificate", QString::fromLatin1(cert.toDer().toHex()) },
-        { "fingerprint", QString::fromLatin1(cert.digest(QCryptographicHash::Sha256).toHex()) } };
+    return {{"certificate", QString::fromLatin1(cert.toDer().toHex())},
+        {"fingerprint", QString::fromLatin1(cert.digest(QCryptographicHash::Sha256).toHex())}};
 }
-QJsonObject exchange(const QJsonObject&) { return identity(); }
-const QJsonObject Physical { { "id", "9007199254740993" }, { "registry", "18446744073709551615" },
-    { "name", "Test joystick" }, { "vendor", 123 }, { "product", 456 }, { "selectable", true } };
-QJsonObject options(bool enabled = true)
-{
-    return { { "enabled", enabled }, { "library", "/sdk/library" }, { "endpoint", "/service" },
-        { "usb", "0.0.0.0:3337" }, { "control", "0.0.0.0:3338" } };
-}
-class FakeControl : public KnightBusControl
-{
-public:
-    QStringList calls;
-    QStringList inspected;
-    int opens = 0;
-    bool opened = false;
-    bool leases = true;
-    bool storage = false;
-    bool unavailable = false;
-    QString failOperation;
-    std::function<void(QString)> after;
-    void open(const QString&, const QString&) override
-    {
-        ++opens;
-        if (unavailable) {
-            throw KnightBusError { 4, "unavailable" };
-        }
-        opened = true;
-    }
-    void close() override { opened = false; }
-    bool validIdentity(const QJsonObject& value) override { return value == identity(); }
-    QJsonObject lastActivity;
-    QJsonObject activity(const QJsonObject& request, const std::function<bool()>& cancelled = {}) override
-    {
-        const auto op = request["operation"].toString();
-        calls << op;
-        lastActivity = request;
-        if (after) {
-            after(op);
-        }
-        if ((cancelled && cancelled()) || op == failOperation) {
-            throw KnightBusError { SdkCancelled, "activity cancelled or failed" };
-        }
-        return { { "active", op != "stop" } };
-    }
-    QJsonObject call(const QJsonObject& request) override
-    {
-        Q_ASSERT(opened);
-        auto args = request["value"].toArray();
-        QString op = request["kind"] == "host" ? request["value"].toObject()["operation"].toString()
-                                               : args[0].toString();
-        calls << op;
-        if (after) {
-            after(op);
-        }
-        if (op == failOperation) {
-            throw KnightBusError { 5, "denied" };
-        }
-        if (op == "host-status")
-            return { { "host",
-                QJsonObject { { "value",
-                    QJsonObject { { "exporter", true }, { "capture_ready", true }, { "grant_leases", leases },
-                        { "role", "idle" }, { "certificate", identity()["certificate"] },
-                        { "fingerprint", identity()["fingerprint"] } } } } } };
-        if (op == "physical")
-            return { { "host", QJsonObject { { "value", QJsonArray { Physical } } } } };
-        if (op == "physical-inspect") {
-            inspected << args[1].toString();
-            return { { "storage", storage } };
-        }
-        throw KnightBusError { 1, "unexpected command" };
-    }
-};
-}
-
-// Local TLS server. Its key is public test data only.
-class TestSunshine : public QTcpServer
-{
-public:
-    QString scenario;
-    int requests = 0;
-    bool clientCertificateSeen = false;
-    void incomingConnection(qintptr descriptor) override
-    {
-        auto socket = new QSslSocket(this);
-        socket->setLocalCertificate(QSslCertificate(fixture("cert.pem")));
-        socket->setPrivateKey(QSslKey(fixture("key.pem"), QSsl::Rsa));
-        socket->setPeerVerifyMode(QSslSocket::QueryPeer);
-        connect(socket, &QSslSocket::disconnected, socket, &QObject::deleteLater);
-        QVERIFY(socket->setSocketDescriptor(descriptor));
-        auto input = std::make_shared<QByteArray>();
-        connect(socket, &QSslSocket::readyRead, socket, [this, socket, input] {
-            *input += socket->readAll();
-            const auto split = input->indexOf("\r\n\r\n");
-            if (split < 0) {
-                return;
-            }
-            int length = 0;
-            for (const auto& line : input->left(split).split('\n')) {
-                if (line.toLower().startsWith("content-length:"))
-                    length = line.mid(15).trimmed().toInt();
-            }
-            if (input->size() < split + 4 + length || length == 0) {
-                return;
-            }
-            ++requests;
-            clientCertificateSeen = !socket->peerCertificate().isNull();
-            const auto request = QJsonDocument::fromJson(input->mid(split + 4, length)).object();
-            QVERIFY(input->startsWith("POST /knightbus/session HTTP/1.1"));
-            QCOMPARE(request["exporter"].toObject(), identity());
-            QCOMPARE(request["usb_port"].toInt(), KnightBusTrust::UsbPort);
-            QCOMPARE(request["control_port"].toInt(), KnightBusTrust::ControlPort);
-            if (scenario == "timeout" || scenario == "cancel") {
-                return;
-            }
-            QJsonObject result { { "version", KnightBusTrust::ProtocolVersion },
-                { "nonce", request["nonce"] }, { "importer", identity() } };
-            if (scenario == "nonce")
-                result["nonce"] = "wrong";
-            if (scenario == "version")
-                result["version"] = 2;
-            if (scenario == "identity")
-                result["importer"] = QJsonObject { { "certificate", "00" }, { "fingerprint", identity()["fingerprint"] } };
-            QByteArray body = scenario == "oversize" ? QByteArray(KnightBusTrust::MaxResponseBytes + 1, 'x')
-                                                     : QJsonDocument(result).toJson();
-            const QByteArray status = scenario == "unsupported" ? "404 Not Found"
-                : scenario == "redirect"                        ? "302 Found"
-                                                                : "200 OK";
-            socket->write("HTTP/1.1 " + status
-                + "\r\nContent-Type: application/json\r\nLocation: "
-                  "https://localhost/elsewhere\r\nConnection: close\r\nContent-Length: "
-                + QByteArray::number(body.size()) + "\r\n\r\n" + body);
-            socket->disconnectFromHost();
-        });
-        socket->startServerEncryption();
-    }
-};
 
 class UiBus : public QObject
 {
     Q_OBJECT
+    Q_PROPERTY(int maxDevices READ maxDevices CONSTANT)
     Q_PROPERTY(bool enabled MEMBER enabled NOTIFY preferencesChanged)
     Q_PROPERTY(QVariantList selectedDevices MEMBER selectedDevices NOTIFY preferencesChanged)
     Q_PROPERTY(QVariantMap snapshot READ snapshot NOTIFY snapshotChanged)
@@ -182,10 +108,11 @@ class UiBus : public QObject
     Q_PROPERTY(bool busy READ busy CONSTANT)
     Q_PROPERTY(bool usesMaterial3Theme READ usesMaterial3Theme CONSTANT)
 public:
+    int maxDevices() const { return MaxDevices; }
     bool enabled = false;
     QVariantList selectedDevices;
-    QVariantMap snapshotValue { { "physical", QVariantList { Physical.toVariantMap() } },
-        { "inventoryReady", true } };
+    QVariantMap snapshotValue {
+        {"physical", QVariantList {Joystick.toVariantMap()}}, {"inventoryReady", true}};
     QVariantMap snapshot() const { return snapshotValue; }
     void setSnapshot(QVariantMap value)
     {
@@ -199,17 +126,19 @@ public:
     Q_INVOKABLE void setUiNavMode(bool) { }
     Q_INVOKABLE QVariantList usbHosts() const
     {
-        return { QVariantMap { { "name", "Sunshine" }, { "online", true }, { "usbSupported", false } } };
+        return {QVariantMap {{"name", "Sunshine"}, {"online", true}, {"usbSupported", false}}};
     }
     Q_INVOKABLE void setDeviceAllowed(const QVariantMap& device, bool allowed)
     {
         if (allowed) {
             selectedDevices.append(device);
-        } else {
+        }
+        else {
             for (int i = selectedDevices.size() - 1; i >= 0; --i) {
                 if (sameSelectedDevice(QJsonObject::fromVariantMap(selectedDevices[i].toMap()),
-                        QJsonObject::fromVariantMap(device)))
+                        QJsonObject::fromVariantMap(device))) {
                     selectedDevices.removeAt(i);
+                }
             }
         }
         emit preferencesChanged();
@@ -220,140 +149,432 @@ signals:
     void preferencesChanged();
 };
 
-static QQuickItem* findItem(QQuickItem* root, const QString& name)
+void TestKnightBus::initTestCase()
 {
-    if (root->objectName() == name)
-        return root;
-    for (auto item : root->childItems()) {
-        if (auto result = findItem(item, name))
-            return result;
+    static QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    QCoreApplication::setOrganizationName("MoonlightTests");
+    QCoreApplication::setApplicationName("KnightBus");
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, directory.path());
+    QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, directory.path());
+
+    QQuickStyle::setStyle("Basic");
+    for (auto name : {"ComputerManager", "SdlGamepadKeyNavigation", "SystemProperties"}) {
+        qmlRegisterSingletonType<UiBus>(
+            name, 1, 0, name, [](QQmlEngine*, QJSEngine*) -> QObject* { return new UiBus; });
     }
-    return nullptr;
 }
 
-// Extract the USB section, ignoring braces in strings and comments.
-static QByteArray usbSettingsGroup(const QByteArray& source, bool withLoader = false)
+// Local service test doubles ----------------------------------------------
+
+namespace {
+
+class FakeClient : public Client
 {
-    const auto id = source.indexOf("id: usbSettingsGroupBox");
-    const auto start = source.lastIndexOf(withLoader ? "Loader {" : "GroupBox {", id);
-    if (id < 0 || start < 0) {
-        return {};
+public:
+    int opens = 0;
+    bool opened = false;
+    int inspectionError = KB_OK;
+    QJsonValue storage = false;
+    QStringList calls;
+    QJsonObject lastActivity;
+    QJsonObject status = identity();
+    bool failExport = false;
+    std::function<void()> onExport;
+
+    FakeClient()
+    {
+        status["exporter"] = true;
+        status["capture_ready"] = true;
+        status["grant_leases"] = true;
+        status["role"] = "idle";
     }
-    int depth = 0;
-    char quote = 0;
-    for (auto i = start; i < source.size(); ++i) {
-        const char ch = source[i];
-        if (quote) {
-            if (ch == '\\') {
-                ++i;
-            } else if (ch == quote) {
-                quote = 0;
-            }
-        } else if (source.mid(i, 2) == "//") {
-            i = source.indexOf('\n', i);
-            if (i < 0) {
-                return {};
-            }
-        } else if (source.mid(i, 2) == "/*") {
-            i = source.indexOf("*/", i + 2);
-            if (i < 0) {
-                return {};
-            }
-            ++i;
-        } else if (ch == '"' || ch == '\'') {
-            quote = ch;
-        } else if (ch == '{') {
-            ++depth;
-        } else if (ch == '}' && --depth == 0) {
-            return source.mid(start, i - start + 1);
+
+    void open(const QString&, const QString&) override
+    {
+        ++opens;
+        opened = true;
+    }
+
+    void close() override { opened = false; }
+
+    QJsonObject call(const QStringList& args) override
+    {
+        Q_ASSERT(opened);
+        const auto command = args.first();
+        calls << command;
+        if (command == "host-status") {
+            return {{"host", QJsonObject {{"value", status}}}};
         }
+        if (command == "physical-inspect") {
+            if (inspectionError != KB_OK) {
+                throw Error {inspectionError, "inspection failed"};
+            }
+            return {{"storage", storage}};
+        }
+        throw Error {KB_INVALID, "unexpected command"};
     }
-    return {};
+
+    QJsonObject activity(const QJsonObject& request, const Cancelled& cancelled) override
+    {
+        const auto operation = request["operation"].toString();
+        calls << operation;
+        lastActivity = request;
+        if (operation == "begin_export") {
+            if (failExport) {
+                throw Error {KB_DENIED, "export failed"};
+            }
+            if (onExport) {
+                onExport();
+            }
+        }
+        if (cancelled && cancelled()) {
+            throw Error {KB_CANCELLED, "cancelled"};
+        }
+        return {{"active", operation != "stop"}};
+    }
+};
+
+struct Export
+{
+    FakeClient client;
+    Session session {client};
+    Options options {true, "/sdk/library", "/service"};
+    QJsonArray devices {Joystick};
+    bool cancelled = false;
+    QJsonObject sentIdentity;
+    QJsonObject importer {{"certificate", "peer"}, {"fingerprint", "peer fingerprint"}};
+    Exchange exchange = [this](const QJsonObject& value) {
+        sentIdentity = value;
+        return importer;
+    };
+
+    void start()
+    {
+        session.begin(options, devices, exchange, [this] { return cancelled; });
+    }
+};
+
+struct Discovery
+{
+    FakeClient client;
+    Inventory inventory;
+
+    Discovery() { client.open({}, {}); }
+
+    bool selectable(const QJsonObject& device = Joystick)
+    {
+        const auto devices = inventory.inspect(client, {device});
+        return devices.first().toObject()["selectable"].toBool();
+    }
+};
+
+} // namespace
+
+// Device discovery and consent --------------------------------------------
+
+void TestKnightBus::inspectionCacheFollowsDeviceLifetime()
+{
+    Discovery usb;
+    QVERIFY(usb.selectable());
+    QVERIFY(usb.selectable());
+    QCOMPARE(usb.client.calls, QStringList {"physical-inspect"});
+
+    auto replugged = Joystick;
+    replugged["registry"] = "replacement";
+    QVERIFY(usb.selectable(replugged));
+    QCOMPARE(usb.client.calls.size(), 2);
+
+    usb.inventory.inspect(usb.client, {});
+    QVERIFY(usb.selectable(replugged));
+    QCOMPARE(usb.client.calls.size(), 3);
 }
 
-class TestKnightBus : public QObject
+void TestKnightBus::storageIsNeverSelectable()
 {
-    Q_OBJECT
-private slots:
-    void inventoryInspectsWithoutCaptureAndCachesByIncarnation()
-    {
-        FakeControl control;
-        control.open({}, {});
-        KnightBusInventory inventory;
-        auto result = inventory.inspect(control, QJsonArray { Physical });
-        QVERIFY(result[0].toObject()["selectable"].toBool());
-        QCOMPARE(control.calls, QStringList { "physical-inspect" });
-        inventory.inspect(control, QJsonArray { Physical });
-        QCOMPARE(control.calls.count("physical-inspect"), 1);
-        auto replugged = Physical;
-        replugged["registry"] = "replacement";
-        inventory.inspect(control, QJsonArray { replugged });
-        QCOMPARE(control.calls.count("physical-inspect"), 2);
-        inventory.inspect(control, QJsonArray {});
-        inventory.inspect(control, QJsonArray { replugged });
-        QCOMPARE(control.calls.count("physical-inspect"), 3);
+    Discovery usb;
+    usb.client.storage = true;
+    QVERIFY(!usb.selectable());
+    QCOMPARE(usb.client.calls, QStringList {"physical-inspect"});
+}
+
+void TestKnightBus::inspectionRetriesDeviceErrors_data()
+{
+    QTest::addColumn<int>("code");
+    QTest::newRow("denied") << int(KB_DENIED);
+    QTest::newRow("busy") << int(KB_STATE);
+    QTest::newRow("unsupported") << int(KB_UNSUPPORTED);
+    QTest::newRow("disconnected") << int(KB_NOT_FOUND);
+}
+
+void TestKnightBus::inspectionRetriesDeviceErrors()
+{
+    QFETCH(int, code);
+    Discovery usb;
+    usb.client.inspectionError = code;
+    QVERIFY(!usb.selectable());
+    usb.client.inspectionError = KB_OK;
+    QVERIFY(usb.selectable());
+    QCOMPARE(usb.client.calls.count("physical-inspect"), 2);
+}
+
+void TestKnightBus::inspectionRejectsMalformedReply()
+{
+    Discovery usb;
+    usb.client.storage = "false";
+    QVERIFY_THROWS_EXCEPTION(Error, usb.selectable());
+}
+
+void TestKnightBus::inventoryPropagatesServiceFailure()
+{
+    Discovery usb;
+    usb.client.inspectionError = KB_UNAVAILABLE;
+    QVERIFY_THROWS_EXCEPTION(Error, usb.selectable());
+}
+
+void TestKnightBus::rememberedSelectionMatchesPortAndModel()
+{
+    QVERIFY(sameSelectedDevice(Joystick, Joystick));
+    for (const auto& field : {"id", "vendor", "product"}) {
+        auto changed = Joystick;
+        changed[field] = field == QString("id") ? QJsonValue("another-port") : QJsonValue(999);
+        QVERIFY(!sameSelectedDevice(Joystick, changed));
     }
-    void inventoryExcludesStorageAndRetriesAccessFailures()
-    {
-        FakeControl control;
-        control.open({}, {});
-        KnightBusInventory inventory;
-        control.storage = true;
-        QVERIFY(!inventory.inspect(control, QJsonArray { Physical })[0].toObject()["selectable"].toBool());
-        inventory.clear();
-        control.storage = false;
-        control.failOperation = "physical-inspect"; // Permission denied, as on an OS-owned dock.
-        QVERIFY(!inventory.inspect(control, QJsonArray { Physical })[0].toObject()["selectable"].toBool());
-        control.failOperation.clear();
-        QVERIFY(inventory.inspect(control, QJsonArray { Physical })[0].toObject()["selectable"].toBool());
-        QVERIFY(!control.calls.contains("export"));
-        QVERIFY(!control.calls.contains("lease-grant"));
+}
+
+void TestKnightBus::oldSettingsDoNotGrantConsent()
+{
+    QSettings().setValue("usb/options", "{\"enabled\":true}");
+    QSettings().setValue("usb/hosts/old", "{\"enabled\":true}");
+    KnightBusManager manager;
+    QVERIFY(!manager.enabled());
+    QVERIFY(manager.selectedDevices().isEmpty());
+}
+
+void TestKnightBus::unsupportedHostSkipsService()
+{
+    KnightBusManager manager;
+    manager.setEnabled(true);
+    QVERIFY(manager.enabled());
+    manager.streamStarted(KnightBusHost {});
+    QTRY_VERIFY(manager.lastStreamError().contains("host"));
+    QVERIFY(manager.lastStreamError().contains("unavailable"));
+    QVERIFY(!manager.lastStreamError().contains("SDK"));
+    manager.setEnabled(false);
+}
+
+// Export setup, cancellation and cleanup ----------------------------------
+
+void TestKnightBus::disabledDoesNotContactService()
+{
+    Export usb;
+    usb.options.enabled = false;
+    usb.start();
+    QCOMPARE(usb.client.opens, 0);
+    QVERIFY(usb.client.calls.isEmpty());
+    QVERIFY(!usb.session.active());
+}
+
+void TestKnightBus::emptySelectionDoesNotContactService()
+{
+    Export usb;
+    usb.devices = {};
+    usb.start();
+    QCOMPARE(usb.client.opens, 0);
+}
+
+void TestKnightBus::tooManyDevicesRejectedBeforeSetup()
+{
+    Export usb;
+    while (usb.devices.size() <= MaxDevices) {
+        usb.devices.append(Joystick);
     }
-    void inventoryPropagatesServiceFailure()
-    {
-        class BrokenControl : public FakeControl
-        {
-        public:
-            void open(const QString&, const QString&) override {}
-            void close() override {}
-            QJsonObject call(const QJsonObject&) override
-            {
-                throw KnightBusError { 4, "Service unavailable" };
-            }
-        } control;
-        KnightBusInventory inventory;
-        QVERIFY_EXCEPTION_THROWN(inventory.inspect(control, QJsonArray { Physical }), KnightBusError);
+    QVERIFY_THROWS_EXCEPTION(Error, usb.start());
+    QCOMPARE(usb.client.opens, 0);
+}
+
+void TestKnightBus::localPrerequisites_data()
+{
+    QTest::addColumn<QString>("field");
+    QTest::addColumn<QJsonValue>("value");
+    QTest::newRow("no lease support") << QString("grant_leases") << QJsonValue(false);
+    QTest::newRow("capture denied") << QString("capture_ready") << QJsonValue(false);
+    QTest::newRow("no exporter") << QString("exporter") << QJsonValue(false);
+    QTest::newRow("already importing") << QString("role") << QJsonValue("importer");
+}
+
+void TestKnightBus::localPrerequisites()
+{
+    QFETCH(QString, field);
+    QFETCH(QJsonValue, value);
+    Export usb;
+    usb.client.status[field] = value;
+    QVERIFY_THROWS_EXCEPTION(Error, usb.start());
+    QVERIFY(usb.sentIdentity.isEmpty());
+    QVERIFY(!usb.client.opened);
+    QCOMPARE(usb.client.calls, QStringList {"host-status"});
+}
+
+void TestKnightBus::exchangeSendsOnlyPublicIdentity()
+{
+    Export usb;
+    usb.start();
+    QCOMPARE(usb.sentIdentity, identity());
+    usb.session.stop();
+}
+
+void TestKnightBus::exportUsesSelectedDevicesAndAuthenticatedPeer()
+{
+    Export usb;
+    usb.start();
+    QVERIFY(usb.session.active());
+    const auto request = usb.client.lastActivity;
+    QCOMPARE(request["operation"].toString(), QString("begin_export"));
+    QCOMPARE(request["peer"].toObject(), usb.importer);
+    const QJsonObject selector {{"id", Joystick["id"]}, {"vendor", 123}, {"product", 456}};
+    QCOMPARE(request["devices"].toArray(), QJsonArray {selector});
+    QCOMPARE(request["usb"].toString(), QString("0.0.0.0:3337"));
+    QCOMPARE(request["control"].toString(), QString("0.0.0.0:3338"));
+    usb.session.stop();
+}
+
+void TestKnightBus::renewAndStopAreIdempotentAfterStop()
+{
+    Export usb;
+    usb.start();
+    usb.session.renew();
+    usb.session.stop();
+    usb.session.renew();
+    usb.session.stop();
+    const QStringList expected {"host-status", "begin_export", "poll", "stop"};
+    QCOMPARE(usb.client.calls, expected);
+    QVERIFY(!usb.session.active());
+    QVERIFY(!usb.client.opened);
+}
+
+void TestKnightBus::cancelAfterExchange()
+{
+    Export usb;
+    usb.exchange = [&](const QJsonObject&) {
+        usb.cancelled = true;
+        return usb.importer;
+    };
+    QVERIFY_THROWS_EXCEPTION(Error, usb.start());
+    QVERIFY(!usb.client.calls.contains("begin_export"));
+    QVERIFY(!usb.client.opened);
+}
+
+void TestKnightBus::cancelDuringExport()
+{
+    Export usb;
+    usb.client.onExport = [&] { usb.cancelled = true; };
+    QVERIFY_THROWS_EXCEPTION(Error, usb.start());
+    QCOMPARE(usb.client.calls.count("begin_export"), 1);
+    QVERIFY(!usb.client.opened);
+    QVERIFY(!usb.session.active());
+}
+
+void TestKnightBus::failedExportClosesConnection()
+{
+    Export usb;
+    usb.client.failExport = true;
+    QVERIFY_THROWS_EXCEPTION(Error, usb.start());
+    QVERIFY(!usb.client.opened);
+    QVERIFY(!usb.session.active());
+    QVERIFY(!usb.client.calls.contains("lease-grant"));
+}
+
+// SDK loading and live service --------------------------------------------
+
+void TestKnightBus::locatesPrivateRuntimeAndSharedService()
+{
+    const auto settings = localOptions();
+    const auto directory = QCoreApplication::applicationDirPath();
+#ifdef Q_OS_MACOS
+    QCOMPARE(settings.library, QDir::cleanPath(directory + "/../Frameworks/libknightbus.dylib"));
+    QCOMPARE(settings.endpoint, QString("/var/run/knightbus/control"));
+#elif defined(Q_OS_WIN)
+    QCOMPARE(settings.library, directory + "/knightbus.dll");
+    QCOMPARE(settings.endpoint, QString(R"(\\.\pipe\knightbus-control)"));
+#else
+    QCOMPARE(settings.library, directory + "/libknightbus.so");
+    QCOMPARE(settings.endpoint,
+        QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation) + "/knightbus/control");
+#endif
+}
+
+void TestKnightBus::missingSdkFailsWithoutAProcessCrash()
+{
+    Client client;
+    QVERIFY_THROWS_EXCEPTION(Error, client.open("/missing/libknightbus.dylib", "/missing/service"));
+    client.close();
+}
+
+void TestKnightBus::liveServiceUsesTheRealSdk()
+{
+    const auto library = qEnvironmentVariable("KNIGHTBUS_TEST_LIBRARY");
+    const auto endpoint = qEnvironmentVariable("KNIGHTBUS_TEST_ENDPOINT");
+    if (library.isEmpty() || endpoint.isEmpty()) {
+        QSKIP("Set SDK and isolated daemon paths to run the real service smoke test");
     }
-    void capabilityRequiresPairedHttpsAndKnownVersion()
-    {
-        using KnightBusCapability::negotiatedVersion;
-        QCOMPARE(negotiatedVersion("1", true, true, true, false), 1);
-        for (const auto& advertised : { "", "0", "2", "01", "1junk" }) {
-            QCOMPARE(negotiatedVersion(advertised, true, true, true, false), 0);
+    Client client;
+    client.open(library, endpoint);
+    const auto info = client.call({"info"});
+    QCOMPARE(info["version"].toInt(), int(KB_CONTROL_VERSION));
+    QVERIFY(info["epoch"].isString());
+    const auto status = client.hostStatus();
+    QVERIFY(status["grant_leases"].toBool());
+    const QJsonObject localIdentity {
+        {"certificate", status["certificate"]}, {"fingerprint", status["fingerprint"]}};
+    QVERIFY(client.validIdentity(localIdentity));
+    QVERIFY(!client.validIdentity(status));
+    QCOMPARE(status["role"].toString(), QString("idle"));
+    // An eight-device request must reach device checks, not fail its lease budget.
+    // Use missing devices so this never captures hardware.
+    QJsonArray devices;
+    QSet<QString> ids;
+    if (status["exporter"].toBool()) {
+        const auto physical = client.physicalDevices();
+        for (const auto& value : physical) {
+            ids.insert(value.toObject()["id"].toString());
         }
-        QCOMPARE(negotiatedVersion("1", false, true, true, false), 0);
-        QCOMPARE(negotiatedVersion("1", true, false, true, false), 0);
-        QCOMPARE(negotiatedVersion("1", true, true, false, false), 0);
-        QCOMPARE(negotiatedVersion("1", true, true, true, true), 0);
     }
-    void pairedHttpsExchange_data()
-    {
-        QTest::addColumn<QString>("scenario");
-        for (auto name : { "success", "pin", "unsupported", "redirect", "nonce", "version", "identity",
-                 "oversize", "timeout", "cancel" }) {
-            QTest::newRow(name) << QString(name);
+    for (quint64 id = 1; devices.size() < MaxDevices; ++id) {
+        if (!ids.contains(QString::number(id))) {
+            devices.append(QJsonObject {{"id", QString::number(id)}, {"vendor", 0}, {"product", 0}});
         }
     }
-    void pairedHttpsExchange()
+    try {
+        client.activity({{"operation", "begin_export"}, {"peer", identity()}, {"devices", devices},
+            {"usb", "127.0.0.1:3337"}, {"control", "127.0.0.1:3338"}});
+        QFAIL("Missing devices must not start forwarding");
+    }
+    catch (const Error& error) {
+        QVERIFY2(error.code == KB_NOT_FOUND || error.code == KB_DENIED || error.code == KB_UNSUPPORTED,
+            qPrintable(error.message));
+    }
+    QVERIFY(client.call({"list"})["devices"].toArray().isEmpty());
+    QVERIFY(client.call({"sessions"})["sessions"].toArray().isEmpty());
+    client.close();
+}
+
+// Paired HTTPS exchange ---------------------------------------------------
+
+// The server runs on the test thread while the real client performs the exchange.
+class MockKnightBusHost : public QTcpServer
+{
+public:
+    QString scenario;
+    int requests = 0;
+    bool clientCertificateSeen = false;
+
+    KnightBusHost pairedHost() const
     {
-        QFETCH(QString, scenario);
-        TestSunshine server;
-        server.scenario = scenario;
-        QVERIFY(server.listen(QHostAddress::LocalHost));
         KnightBusHost host;
         host.address = "127.0.0.1";
-        host.httpsPort = server.serverPort();
-        host.protocolVersion = KnightBusTrust::ProtocolVersion;
+        host.httpsPort = serverPort();
+        host.protocolVersion = KnightBusCapability::ProtocolVersion;
         host.certificate = QSslCertificate(fixture("cert.pem"));
         host.clientIdentity = QSslConfiguration::defaultConfiguration();
         host.clientIdentity.setLocalCertificate(host.certificate);
@@ -361,392 +582,365 @@ private slots:
         if (scenario == "pin") {
             host.certificate = QSslCertificate(fixture("other-cert.pem"));
         }
-        QJsonObject result;
-        QString failure;
-        std::atomic<bool> done { false };
-        std::atomic<bool> cancelled { false };
-        std::unique_ptr<QThread> worker(QThread::create([&] {
-            try {
-                result = KnightBusTrust::exchange(
-                    host, identity(), [&] { return cancelled.load(); },
-                    [](const QJsonObject& value) { return value == identity(); });
-            } catch (const KnightBusError& error) {
-                failure = error.message;
-            }
-            done.store(true);
-        }));
-        worker->start();
-        if (scenario == "cancel") {
-            QTRY_COMPARE(server.requests, 1);
-            cancelled.store(true);
-        }
-        QTRY_VERIFY_WITH_TIMEOUT(done.load(), KnightBusTrust::RequestTimeoutMs + 3000);
-        worker->wait();
-        if (scenario == "success") {
-            QVERIFY2(failure.isEmpty(), qPrintable(failure));
-            QCOMPARE(result, identity());
-            QVERIFY(server.clientCertificateSeen);
-        } else {
-            QVERIFY(result.isEmpty());
-            QVERIFY2(!failure.isEmpty(), qPrintable(scenario));
-        }
-        if (scenario == "pin")
-            QCOMPARE(server.requests, 0);
-        else
-            QCOMPARE(server.requests, 1); // Do not follow redirects.
-    }
-    void settingsDoNotMigrateOldConsentAndUnsupportedHostSkipsService()
-    {
-        QTemporaryDir directory;
-        QVERIFY(directory.isValid());
-        QCoreApplication::setOrganizationName("MoonlightTests");
-        QCoreApplication::setApplicationName("KnightBus");
-        QSettings::setDefaultFormat(QSettings::IniFormat);
-        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, directory.path());
-        QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, directory.path());
-        QSettings().setValue("usb/options", "{\"enabled\":true}");
-        QSettings().setValue("usb/hosts/old", "{\"enabled\":true}");
-        KnightBusManager manager;
-        QVERIFY(!manager.enabled());
-        QVERIFY(manager.selectedDevices().isEmpty());
-        manager.setEnabled(true);
-        QVERIFY(manager.enabled());
-        manager.streamStarted(KnightBusHost {});
-        QTRY_VERIFY(manager.lastStreamError().contains("host"));
-        QVERIFY(manager.lastStreamError().contains("unavailable"));
-        QVERIFY(!manager.lastStreamError().contains("SDK"));
-        manager.setEnabled(false);
-        manager.streamStopped();
-    }
-    void disabledDoesNotContactService()
-    {
-        FakeControl control;
-        KnightBusSession session(control);
-        session.begin(options(false), QJsonArray { Physical }, exchange, [] { return false; });
-        QCOMPARE(control.opens, 0);
-        QVERIFY(control.calls.isEmpty());
-        QVERIFY(!session.active());
-    }
-    void incompatibleLocalServiceDoesNotReserveTheRemoteImporter()
-    {
-        FakeControl control;
-        control.leases = false;
-        KnightBusSession session(control);
-        bool exchanged = false;
-        QVERIFY_EXCEPTION_THROWN(session.begin(
-                                     options(), QJsonArray { Physical },
-                                     [&](const QJsonObject&) {
-                                         exchanged = true;
-                                         return identity();
-                                     },
-                                     [] { return false; }),
-            KnightBusError);
-        QVERIFY(!exchanged);
-        QVERIFY(!control.opened);
-        QVERIFY(!control.calls.contains("begin_export"));
-    }
-    void identityExchangeExcludesLocalHostStatusFields()
-    {
-        FakeControl control;
-        KnightBusSession session(control);
-        QJsonObject sentIdentity;
-        session.begin(options(), QJsonArray { Physical },
-            [&](const QJsonObject& value) {
-                sentIdentity = value;
-                return identity();
-            },
-            [] { return false; });
-        QCOMPARE(sentIdentity, identity());
-        QVERIFY(control.validIdentity(sentIdentity));
-        session.stop();
-    }
-    void selectedDevicesAndAuthenticatedPeerArePassedToActivity()
-    {
-        FakeControl control;
-        KnightBusSession session(control);
-        session.begin(options(), QJsonArray { Physical }, exchange, [] { return false; });
-        QVERIFY(session.active());
-        QCOMPARE(control.lastActivity["operation"].toString(), QString("begin_export"));
-        QCOMPARE(control.lastActivity["peer"].toObject(), identity());
-        const auto selections = control.lastActivity["devices"].toArray();
-        QCOMPARE(selections.size(), 1);
-        QCOMPARE(selections[0].toObject(),
-            (QJsonObject { { "id", Physical["id"] }, { "vendor", Physical["vendor"] },
-                { "product", Physical["product"] } }));
-        QCOMPARE(control.lastActivity["usb"], options()["usb"]);
-        session.renew();
-        QCOMPARE(control.lastActivity["operation"].toString(), QString("poll"));
-        session.stop();
-        QCOMPARE(control.lastActivity["operation"].toString(), QString("stop"));
-        QVERIFY(!session.active());
-        QVERIFY(!control.opened);
-        session.stop();
-        QCOMPARE(control.calls.count("stop"), 1);
-    }
-    void cancelledSetupClosesSdkWithoutStartingActivity()
-    {
-        FakeControl control;
-        KnightBusSession session(control);
-        bool cancelled = false;
-        QVERIFY_EXCEPTION_THROWN(session.begin(
-                                     options(), QJsonArray { Physical },
-                                     [&](const QJsonObject&) {
-                                         cancelled = true;
-                                         return identity();
-                                     },
-                                     [&] { return cancelled; }),
-            KnightBusError);
-        QVERIFY(!control.calls.contains("begin_export"));
-        QVERIFY(!control.opened);
-    }
-    void cancellationDuringSdkSetupIsForwardedAndConnectionIsClosed()
-    {
-        FakeControl control;
-        KnightBusSession session(control);
-        bool cancelled = false;
-        control.after = [&](const QString& op) {
-            if (op == "begin_export")
-                cancelled = true;
-        };
-        QVERIFY_EXCEPTION_THROWN(
-            session.begin(options(), QJsonArray { Physical }, exchange, [&] { return cancelled; }),
-            KnightBusError);
-        QCOMPARE(control.calls.count("begin_export"), 1);
-        QVERIFY(!control.opened);
-        QVERIFY(!session.active());
-    }
-    void failedSdkActivityClosesConnectionWithoutRawLeaseCommands()
-    {
-        FakeControl control;
-        control.failOperation = "begin_export";
-        KnightBusSession session(control);
-        QVERIFY_EXCEPTION_THROWN(
-            session.begin(options(), QJsonArray { Physical }, exchange, [] { return false; }),
-            KnightBusError);
-        QVERIFY(!control.opened);
-        QVERIFY(!session.active());
-        QVERIFY(!control.calls.contains("lease-grant"));
-    }
-    void rememberedSelectionMatchesPortAndModel()
-    {
-        QVERIFY(sameSelectedDevice(Physical, Physical));
-        for (const auto& field : { "id", "vendor", "product" }) {
-            auto changed = Physical;
-            changed[field] = field == QString("id") ? QJsonValue("another-port") : QJsonValue(999);
-            QVERIFY(!sameSelectedDevice(Physical, changed));
-        }
-    }
-    void locatesPrivateRuntimeAndSharedService()
-    {
-        const auto settings = localOptions();
-        const auto directory = QCoreApplication::applicationDirPath();
-#ifdef Q_OS_MACOS
-        QCOMPARE(settings["library"].toString(), QDir::cleanPath(directory + "/../Frameworks/libknightbus.dylib"));
-        QCOMPARE(settings["endpoint"].toString(), QString("/var/run/knightbus/control"));
-#elif defined(Q_OS_WIN)
-        QCOMPARE(settings["library"].toString(), directory + "/knightbus.dll");
-        QCOMPARE(settings["endpoint"].toString(), QString(R"(\\.\pipe\knightbus-control)"));
-#else
-        QCOMPARE(settings["library"].toString(), directory + "/libknightbus.so");
-        QCOMPARE(settings["endpoint"].toString(),
-            QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation) + "/knightbus/control");
-#endif
+        return host;
     }
 
-    void missingSdkFailsWithoutAProcessCrash()
+private:
+    void incomingConnection(qintptr descriptor) override
     {
-        KnightBusClient client;
-        QVERIFY_EXCEPTION_THROWN(
-            client.open("/missing/libknightbus.dylib", "/missing/service"), KnightBusError);
-        client.close();
+        auto socket = new QSslSocket(this);
+        socket->setLocalCertificate(QSslCertificate(fixture("cert.pem")));
+        socket->setPrivateKey(QSslKey(fixture("key.pem"), QSsl::Rsa));
+        socket->setPeerVerifyMode(QSslSocket::QueryPeer);
+        connect(socket, &QSslSocket::disconnected, socket, &QObject::deleteLater);
+        QVERIFY(socket->setSocketDescriptor(descriptor));
+        connect(socket, &QSslSocket::readyRead, socket, [this, socket] {
+            const auto input = socket->peek(socket->bytesAvailable());
+            const int split = input.indexOf("\r\n\r\n");
+            if (split < 0) {
+                return;
+            }
+            int length = 0;
+            for (const auto& line : input.left(split).split('\n')) {
+                if (line.toLower().startsWith("content-length:")) {
+                    length = line.mid(15).trimmed().toInt();
+                }
+            }
+            if (length > 0 && input.size() >= split + 4 + length) {
+                socket->readAll();
+                QVERIFY(input.startsWith("POST /knightbus/session HTTP/1.1"));
+                respond(socket, QJsonDocument::fromJson(input.mid(split + 4, length)).object());
+            }
+        });
+        socket->startServerEncryption();
     }
-    void liveServiceUsesTheRealSdk()
+
+    QByteArray responseBody(const QJsonObject& request) const
     {
-        const auto library = qEnvironmentVariable("KNIGHTBUS_TEST_LIBRARY");
-        const auto endpoint = qEnvironmentVariable("KNIGHTBUS_TEST_ENDPOINT");
-        if (library.isEmpty() || endpoint.isEmpty())
-            QSKIP("Set SDK and isolated daemon paths to run the real service smoke test");
-        KnightBusClient client;
-        client.open(library, endpoint);
-        const auto info = client.call(kbControl({ "info" }));
-        QCOMPARE(info["version"].toInt(), int(KB_CONTROL_VERSION));
-        QVERIFY(info["epoch"].isString());
-        const auto status = client.call(kbControl({ "host-status" }))["host"].toObject()["value"].toObject();
-        QVERIFY(status["grant_leases"].toBool());
-        const QJsonObject localIdentity {
-            { "certificate", status["certificate"] }, { "fingerprint", status["fingerprint"] } };
-        QVERIFY(client.validIdentity(localIdentity));
-        QVERIFY(!client.validIdentity(status));
-        QCOMPARE(status["role"].toString(), QString("idle"));
-        // An eight-device request must reach device checks, not fail its lease budget.
-        // Use missing devices so this never captures hardware.
-        QJsonArray devices;
-        QSet<QString> ids;
-        if (status["exporter"].toBool()) {
-            const auto physical = client.call(kbControl({ "physical" }))["host"].toObject()["value"].toArray();
-            for (const auto& value : physical) {
-                ids.insert(value.toObject()["id"].toString());
-            }
+        if (scenario == "oversize") {
+            return QByteArray(MaxResponseBytes + 1, 'x');
         }
-        for (quint64 id = 1; devices.size() < KnightBusSession::MaxDevices; ++id) {
-            if (!ids.contains(QString::number(id))) {
-                devices.append(QJsonObject { { "id", QString::number(id) }, { "vendor", 0 }, { "product", 0 } });
-            }
+        QJsonObject reply {{"version", 1}, {"nonce", request["nonce"]}, {"importer", identity()}};
+        if (scenario == "nonce") {
+            reply["nonce"] = "wrong";
         }
+        else if (scenario == "version") {
+            reply["version"] = 2;
+        }
+        else if (scenario == "identity") {
+            auto invalid = identity();
+            invalid["certificate"] = "00";
+            reply["importer"] = invalid;
+        }
+        return QJsonDocument(reply).toJson();
+    }
+
+    void respond(QSslSocket* socket, const QJsonObject& request)
+    {
+        ++requests;
+        clientCertificateSeen = !socket->peerCertificate().isNull();
+        QCOMPARE(request["exporter"].toObject(), identity());
+        QCOMPARE(request["version"].toInt(), 1);
+        QCOMPARE(request["nonce"].toString().size(), 64);
+        QCOMPARE(request["usb_port"].toInt(), 3337);
+        QCOMPARE(request["control_port"].toInt(), 3338);
+        if (scenario == "timeout" || scenario == "cancel") {
+            return;
+        }
+
+        QByteArray status = "200 OK";
+        if (scenario == "unsupported") {
+            status = "404 Not Found";
+        }
+        else if (scenario == "redirect") {
+            status = "302 Found";
+        }
+        const auto body = responseBody(request);
+        socket->write("HTTP/1.1 " + status
+            + "\r\nContent-Type: application/json\r\n"
+              "Location: https://localhost/elsewhere\r\nConnection: close\r\nContent-Length: "
+            + QByteArray::number(body.size()) + "\r\n\r\n" + body);
+        socket->disconnectFromHost();
+    }
+};
+
+void TestKnightBus::capabilityRequiresPairedHttpsAndKnownVersion()
+{
+    using KnightBusCapability::negotiatedVersion;
+    QCOMPARE(negotiatedVersion("1", true, true, true, false), 1);
+    for (const auto& advertised : {"", "0", "2", "01", "1junk"}) {
+        QCOMPARE(negotiatedVersion(advertised, true, true, true, false), 0);
+    }
+    QCOMPARE(negotiatedVersion("1", false, true, true, false), 0);
+    QCOMPARE(negotiatedVersion("1", true, false, true, false), 0);
+    QCOMPARE(negotiatedVersion("1", true, true, false, false), 0);
+    QCOMPARE(negotiatedVersion("1", true, true, true, true), 0);
+}
+
+void TestKnightBus::pairedHttpsExchange_data()
+{
+    QTest::addColumn<QString>("expectedError");
+    QTest::newRow("success") << QString();
+    QTest::newRow("pin") << QString("certificate");
+    QTest::newRow("unsupported") << QString("does not support");
+    QTest::newRow("redirect") << QString("rejected");
+    QTest::newRow("nonce") << QString("invalid USB identity");
+    QTest::newRow("version") << QString("invalid USB identity");
+    QTest::newRow("identity") << QString("invalid USB identity");
+    QTest::newRow("oversize") << QString("oversized");
+    QTest::newRow("timeout") << QString("timed out");
+    QTest::newRow("cancel") << QString("cancelled");
+}
+
+void TestKnightBus::pairedHttpsExchange()
+{
+    QFETCH(QString, expectedError);
+    MockKnightBusHost server;
+    server.scenario = QTest::currentDataTag();
+    QVERIFY(server.listen(QHostAddress::LocalHost));
+    const auto host = server.pairedHost();
+    const auto localIdentity = identity();
+    QJsonObject result;
+    QString failure;
+    std::atomic<bool> done {false};
+    std::atomic<bool> cancelled {false};
+    std::unique_ptr<QThread> worker(QThread::create([&] {
         try {
-            client.activity({ { "operation", "begin_export" }, { "peer", identity() },
-                { "devices", devices }, { "usb", "127.0.0.1:3337" }, { "control", "127.0.0.1:3338" } });
-            QFAIL("Missing devices must not start forwarding");
-        } catch (const KnightBusError& error) {
-            QVERIFY2(error.code == SdkNotFound || error.code == SdkDenied || error.code == SdkUnsupported,
-                qPrintable(error.message));
+            result = exchangeIdentity(
+                host, localIdentity, [&] { return cancelled.load(); },
+                [&](const QJsonObject& value) { return value == localIdentity; });
         }
-        QVERIFY(client.call(kbControl({ "list" }))["devices"].toArray().isEmpty());
-        QVERIFY(client.call(kbControl({ "sessions" }))["sessions"].toArray().isEmpty());
-        client.close();
+        catch (const Error& error) {
+            failure = error.message;
+        }
+        done.store(true);
+    }));
+    worker->start();
+    if (server.scenario == "cancel") {
+        QTRY_COMPARE(server.requests, 1);
+        cancelled.store(true);
     }
-    void preferencesLoadWithSharingOffAndNoDeviceSelected()
-    {
-        QQuickStyle::setStyle("Basic");
-        for (auto name :
-            { "ComputerManager", "SdlGamepadKeyNavigation", "SystemProperties", "StreamingPreferences" }) {
-            qmlRegisterSingletonType<UiBus>(
-                name, 1, 0, name, [](QQmlEngine*, QJSEngine*) -> QObject* { return new UiBus; });
+    QTRY_VERIFY_WITH_TIMEOUT(done.load(), ExchangeTimeoutMs + 3000);
+    worker->wait();
+    if (server.scenario == "success") {
+        QVERIFY2(failure.isEmpty(), qPrintable(failure));
+        QCOMPARE(result, identity());
+        QVERIFY(server.clientCertificateSeen);
+    }
+    else {
+        QVERIFY(result.isEmpty());
+        QVERIFY2(failure.contains(expectedError), qPrintable(failure));
+    }
+    if (server.scenario == "pin") {
+        QCOMPARE(server.requests, 0);
+    }
+    else {
+        QCOMPARE(server.requests, 1); // Do not follow redirects.
+    }
+}
+
+// Settings UI -------------------------------------------------------------
+
+static QQuickItem* findItem(QQuickItem* root, const QString& name)
+{
+    if (root->objectName() == name) {
+        return root;
+    }
+    for (auto item : root->childItems()) {
+        if (auto result = findItem(item, name)) {
+            return result;
         }
-        QQmlEngine engine;
-        QSignalSpy warnings(&engine, &QQmlEngine::warnings);
-        UiBus uiBus;
-        engine.rootContext()->setContextProperty("usbSettings", &uiBus);
-        const auto settingsPath = QFINDTESTDATA("../../gui/SettingsView.qml");
-        QFile settingsFile(settingsPath);
-        QVERIFY(settingsFile.open(QIODevice::ReadOnly));
-        const auto settingsSource = settingsFile.readAll();
-        const auto group = usbSettingsGroup(settingsSource);
-        QVERIFY(!group.isEmpty());
-        QQmlComponent component(&engine);
-        component.setData(settingsSource.left(settingsSource.indexOf("Flickable {")) + group,
-            QUrl::fromLocalFile(settingsPath));
-        QScopedPointer<QObject> page(component.create());
-        QVERIFY2(page, qPrintable(component.errorString()));
-        QQuickWindow window;
+    }
+    return nullptr;
+}
+
+struct SettingsPage
+{
+    UiBus bus;
+    QQmlEngine engine;
+    QSignalSpy warnings {&engine, &QQmlEngine::warnings};
+    QQuickWindow window;
+    QScopedPointer<QQuickItem> loader;
+    QObject* page = nullptr;
+    QObject* enabled = nullptr;
+    QObject* picker = nullptr;
+    QObject* popup = nullptr;
+    QQuickItem* choices = nullptr;
+
+    void load(bool available = true)
+    {
+        engine.rootContext()->setContextProperty("usbSettings", available ? &bus : nullptr);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(QFINDTESTDATA("../../gui/UsbSettings.qml")));
+        loader.reset(qobject_cast<QQuickItem*>(component.create()));
+        QVERIFY2(loader, qPrintable(component.errorString()));
         window.resize(900, 700);
-        auto root = qobject_cast<QQuickItem*>(page.data());
-        QVERIFY(root);
-        root->setParentItem(window.contentItem());
-        root->setWidth(window.width());
-        root->setHeight(window.height());
+        loader->setParentItem(window.contentItem());
+        loader->setWidth(window.width());
         window.show();
         QCoreApplication::processEvents();
-        QCOMPARE(page->property("selected").toList().size(), 0);
-        auto enabled = page->findChild<QObject*>("usbFeatureEnabled");
+        page = loader->property("item").value<QObject*>();
+        if (!available) {
+            return;
+        }
+        QVERIFY(page);
+        enabled = page->findChild<QObject*>("usbFeatureEnabled");
+        picker = page->findChild<QObject*>("usbDevicePicker");
         QVERIFY(enabled);
-        QVERIFY(!enabled->property("checked").toBool());
-        auto picker = page->findChild<QObject*>("usbDevicePicker");
         QVERIFY(picker);
-        QVERIFY(!picker->property("enabled").toBool());
-        QCOMPARE(picker->property("displayText").toString(), QString("Select USB devices"));
-        auto bus = &uiBus;
-        QVERIFY(bus);
-        auto second = Physical.toVariantMap();
-        second["registry"] = "123456";
-        second["id"] = "654321";
-        second["name"] = "Second joystick";
-        bus->setSnapshot(
-            { { "physical", QVariantList { Physical.toVariantMap(), second } }, { "inventoryReady", true } });
+        popup = picker->property("popup").value<QObject*>();
+        QVERIFY(popup);
+        choices = popup->property("contentItem").value<QQuickItem*>();
+        QVERIFY(choices);
+    }
+
+    void showDevices(const QVariantList& devices)
+    {
+        bus.setSnapshot({{"physical", devices}, {"inventoryReady", true}});
+    }
+
+    void openPicker()
+    {
         enabled->setProperty("checked", true);
         QVERIFY(QMetaObject::invokeMethod(enabled, "clicked"));
         QVERIFY(picker->property("enabled").toBool());
-        auto popup = picker->property("popup").value<QObject*>();
-        QVERIFY(popup);
         QVERIFY(QMetaObject::invokeMethod(popup, "open"));
         QTRY_VERIFY(popup->property("opened").toBool());
-        auto choices = popup->property("contentItem").value<QQuickItem*>();
-        QVERIFY(choices);
-        QTRY_VERIFY(findItem(choices, "usbDevice-" + Physical["registry"].toString()));
-        auto device = findItem(choices, "usbDevice-" + Physical["registry"].toString());
-        QVERIFY(!device->property("checked").toBool());
-        // Keep the dropdown open after a click.
-        QTest::mouseClick(&window, Qt::LeftButton, Qt::NoModifier,
-            device->mapToScene(QPointF(device->width() / 2, device->height() / 2)).toPoint());
-        QTRY_COMPARE(page->property("selected").toList().size(), 1);
-        QVERIFY(popup->property("opened").toBool());
-        QCOMPARE(picker->property("displayText").toString(), Physical["name"].toString());
-        auto refreshed = Physical.toVariantMap();
-        refreshed["registry"] = "after-release";
-        bus->setSnapshot({ { "physical", QVariantList { refreshed, second } }, { "inventoryReady", true } });
-        QTRY_COMPARE(page->property("devices").toList().size(), 2);
-        QTRY_VERIFY(findItem(choices, "usbDevice-after-release"));
-        QVERIFY(findItem(choices, "usbDevice-after-release")->property("checked").toBool());
-        // Keep it open for keyboard selection too.
-        QTest::keyClick(&window, Qt::Key_Down);
-        QTest::keyClick(&window, Qt::Key_Space);
-        QTRY_COMPARE(page->property("selected").toList().size(), 2);
-        QCOMPARE(picker->property("displayText").toString(), QString("2 devices selected"));
-        QVERIFY(popup->property("opened").toBool());
-        QTest::keyClick(&window, Qt::Key_Space);
-        QTRY_COMPARE(page->property("selected").toList().size(), 1);
-        QTest::keyClick(&window, Qt::Key_Up);
-        QTest::keyClick(&window, Qt::Key_Return);
-        QTRY_COMPARE(page->property("selected").toList().size(), 0);
-        QCOMPARE(picker->property("displayText").toString(), QString("Select USB devices"));
-        QTest::keyClick(&window, Qt::Key_Escape);
-        QTRY_VERIFY(!popup->property("visible").toBool());
-        auto blocked = Physical.toVariantMap();
-        blocked["id"] = "777";
-        blocked["registry"] = "888";
-        blocked["name"] = "Unavailable dock";
-        blocked["selectable"] = false;
-        bus->setSnapshot({ { "physical", QVariantList { Physical.toVariantMap(), blocked } },
-            { "inventoryReady", true } });
-        QCOMPARE(page->property("devices").toList().size(), 1);
-        // Allow removing disconnected devices.
-        bus->setDeviceAllowed(blocked, true);
-        QCOMPARE(page->property("devices").toList().size(), 2);
-        QVERIFY(QMetaObject::invokeMethod(popup, "open"));
-        QTRY_VERIFY(popup->property("opened").toBool());
-        QTRY_VERIFY(findItem(choices, "usbDevice-888"));
-        auto unavailableChoice = findItem(choices, "usbDevice-888");
-        QVERIFY(unavailableChoice->property("checked").toBool());
-        QVERIFY(unavailableChoice->property("text").toString().contains("unavailable"));
-        QVERIFY(QMetaObject::invokeMethod(unavailableChoice, "clicked"));
-        QTRY_COMPARE(page->property("selected").toList().size(), 0);
-        QCOMPARE(page->property("devices").toList().size(), 1);
-        QVERIFY(QMetaObject::invokeMethod(popup, "close"));
-        QTRY_VERIFY(!popup->property("visible").toBool());
-        auto inventoryStatus = page->findChild<QObject*>("usbInventoryStatus");
-        QVERIFY(inventoryStatus);
-        QVERIFY(!inventoryStatus->property("visible").toBool());
-        bus->setSnapshot({ { "physical", QVariantList { blocked } }, { "inventoryReady", true } });
-        QCOMPARE(inventoryStatus->property("text").toString(), QString("No compatible USB devices."));
-        bus->setSnapshot({ { "physical", QVariantList {} }, { "inventoryReady", true } });
-        QCOMPARE(inventoryStatus->property("text").toString(), QString("No USB devices connected."));
-        bus->setSnapshot({ { "physical", QVariantList {} }, { "inventoryReady", false },
-            { "inventoryError", "Incompatible local service" }, { "inventoryErrorCode", 7 } });
-        QVERIFY(inventoryStatus->property("visible").toBool());
-        QCOMPARE(inventoryStatus->property("text").toString(), QString("USB service needs updating."));
-        bus->setSnapshot({ { "physical", QVariantList {} }, { "inventoryReady", false },
-            { "inventoryError", "Service unavailable" }, { "inventoryErrorCode", 4 } });
-        QCOMPARE(inventoryStatus->property("text").toString(), QString("Couldn't read USB devices."));
-        bus->setSnapshot(
-            { { "physical", QVariantList { Physical.toVariantMap() } }, { "inventoryReady", true } });
-        QVERIFY(!inventoryStatus->property("visible").toBool());
-        QVERIFY2(warnings.isEmpty(), "The USB section emitted QML warnings");
-
-        QQmlEngine disabledEngine;
-        disabledEngine.rootContext()->setContextProperty("usbSettings", static_cast<QObject*>(nullptr));
-        QSignalSpy disabledWarnings(&disabledEngine, &QQmlEngine::warnings);
-        QQmlComponent disabled(&disabledEngine);
-        disabled.setData(settingsSource.left(settingsSource.indexOf("Flickable {"))
-                + "Column { width: 900; padding: 10; " + usbSettingsGroup(settingsSource, true) + " }",
-            QUrl::fromLocalFile(settingsPath));
-        QScopedPointer<QObject> hidden(disabled.create());
-        QVERIFY2(hidden, qPrintable(disabled.errorString()));
-        const auto loader = qobject_cast<QQuickItem*>(hidden.data())->childItems().first();
-        QVERIFY(!loader->property("active").toBool());
-        QVERIFY(!loader->property("item").value<QObject*>());
-        QVERIFY(disabledWarnings.isEmpty());
     }
+
+    int selectedCount() const { return page->property("selected").toList().size(); }
+    int deviceCount() const { return page->property("devices").toList().size(); }
+    QString label() const { return picker->property("displayText").toString(); }
 };
+
+static QVariantMap blockedDevice()
+{
+    auto blocked = Joystick.toVariantMap();
+    blocked["id"] = "777";
+    blocked["registry"] = "888";
+    blocked["name"] = "Unavailable dock";
+    blocked["selectable"] = false;
+    return blocked;
+}
+
+void TestKnightBus::noServiceHidesSettings()
+{
+    SettingsPage ui;
+    ui.load(false);
+    QVERIFY(ui.loader);
+    QVERIFY(!ui.loader->property("active").toBool());
+    QVERIFY(!ui.page);
+    QVERIFY(ui.warnings.isEmpty());
+}
+
+void TestKnightBus::forwardingStartsDisabled()
+{
+    SettingsPage ui;
+    ui.load();
+    QVERIFY(ui.choices);
+    QCOMPARE(ui.selectedCount(), 0);
+    QVERIFY(!ui.enabled->property("checked").toBool());
+    QVERIFY(!ui.picker->property("enabled").toBool());
+    QCOMPARE(ui.label(), QString("Select USB devices"));
+    QVERIFY(ui.warnings.isEmpty());
+}
+
+void TestKnightBus::multiSelectWithMouseAndKeyboard()
+{
+    SettingsPage ui;
+    ui.load();
+    QVERIFY(ui.choices);
+    auto second = Joystick.toVariantMap();
+    second["registry"] = "123456";
+    second["id"] = "654321";
+    second["name"] = "Second joystick";
+    ui.showDevices({Joystick.toVariantMap(), second});
+    ui.openPicker();
+    QVERIFY(ui.popup->property("opened").toBool());
+
+    const auto name = "usbDevice-" + Joystick["registry"].toString();
+    QTRY_VERIFY(findItem(ui.choices, name));
+    auto device = findItem(ui.choices, name);
+    QVERIFY(!device->property("checked").toBool());
+    QTest::mouseClick(&ui.window, Qt::LeftButton, Qt::NoModifier,
+        device->mapToScene(device->boundingRect().center()).toPoint());
+    QTRY_COMPARE(ui.selectedCount(), 1);
+    QVERIFY(ui.popup->property("opened").toBool());
+    QCOMPARE(ui.label(), Joystick["name"].toString());
+
+    // The OS registry ID changes when the device is released.
+    auto refreshed = Joystick.toVariantMap();
+    refreshed["registry"] = "after-release";
+    ui.showDevices({refreshed, second});
+    QTRY_COMPARE(ui.deviceCount(), 2);
+    QTRY_VERIFY(findItem(ui.choices, "usbDevice-after-release"));
+    QVERIFY(findItem(ui.choices, "usbDevice-after-release")->property("checked").toBool());
+
+    QTest::keyClick(&ui.window, Qt::Key_Down);
+    QTest::keyClick(&ui.window, Qt::Key_Space);
+    QTRY_COMPARE(ui.selectedCount(), 2);
+    QCOMPARE(ui.label(), QString("2 devices selected"));
+    QVERIFY(ui.popup->property("opened").toBool());
+
+    QTest::keyClick(&ui.window, Qt::Key_Space);
+    QTRY_COMPARE(ui.selectedCount(), 1);
+    QTest::keyClick(&ui.window, Qt::Key_Up);
+    QTest::keyClick(&ui.window, Qt::Key_Return);
+    QTRY_COMPARE(ui.selectedCount(), 0);
+    QCOMPARE(ui.label(), QString("Select USB devices"));
+    QTest::keyClick(&ui.window, Qt::Key_Escape);
+    QTRY_VERIFY(!ui.popup->property("visible").toBool());
+    QVERIFY(ui.warnings.isEmpty());
+}
+
+void TestKnightBus::unavailableSelectionCanBeRemoved()
+{
+    SettingsPage ui;
+    ui.load();
+    QVERIFY(ui.choices);
+    const auto blocked = blockedDevice();
+    ui.showDevices({Joystick.toVariantMap(), blocked});
+    QCOMPARE(ui.deviceCount(), 1);
+    ui.bus.setDeviceAllowed(blocked, true);
+    QCOMPARE(ui.deviceCount(), 2);
+    ui.openPicker();
+    QVERIFY(ui.popup->property("opened").toBool());
+    QTRY_VERIFY(findItem(ui.choices, "usbDevice-888"));
+    auto choice = findItem(ui.choices, "usbDevice-888");
+    QVERIFY(choice->property("checked").toBool());
+    QVERIFY(choice->property("text").toString().contains("unavailable"));
+    QVERIFY(QMetaObject::invokeMethod(choice, "clicked"));
+    QTRY_COMPARE(ui.selectedCount(), 0);
+    QCOMPARE(ui.deviceCount(), 1);
+    QVERIFY(QMetaObject::invokeMethod(ui.popup, "close"));
+    QTRY_VERIFY(!ui.popup->property("visible").toBool());
+    QVERIFY(ui.warnings.isEmpty());
+}
+
+void TestKnightBus::inventoryMessages()
+{
+    SettingsPage ui;
+    ui.load();
+    QVERIFY(ui.choices);
+    auto status = ui.page->findChild<QObject*>("usbInventoryStatus");
+    QVERIFY(status);
+    QVERIFY(!status->property("visible").toBool());
+
+    ui.showDevices({blockedDevice()});
+    QCOMPARE(status->property("text").toString(), QString("No compatible USB devices."));
+    ui.showDevices({});
+    QCOMPARE(status->property("text").toString(), QString("No USB devices connected."));
+
+    ui.bus.setSnapshot({{"inventoryReady", false}, {"inventoryError", "Incompatible local service"},
+        {"needsUpdate", true}});
+    QVERIFY(status->property("visible").toBool());
+    QCOMPARE(status->property("text").toString(), QString("USB service needs updating."));
+    ui.bus.setSnapshot({{"inventoryReady", false}, {"inventoryError", "Service unavailable"},
+        {"needsUpdate", false}});
+    QCOMPARE(status->property("text").toString(), QString("Couldn't read USB devices."));
+    ui.showDevices({Joystick.toVariantMap()});
+    QVERIFY(!status->property("visible").toBool());
+    QVERIFY(ui.warnings.isEmpty());
+}
 
 QTEST_MAIN(TestKnightBus)
 #include "tst_knightbus.moc"

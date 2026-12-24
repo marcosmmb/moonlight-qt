@@ -44,8 +44,10 @@ Hosting for Moonlight's Debian and L4T package repositories is graciously provid
 
 ### Optional USB passthrough
 
-On macOS (Apple Silicon or Intel), Windows x64 and Linux x64, qmake uses Python 3
-to download the [KnightBus v0.2.0-rc.1 SDK](https://github.com/marcosmmb/knightbus/releases/tag/v0.2.0-rc.1).
+The [KnightBus v0.2.0-rc.1 SDK](https://github.com/marcosmmb/knightbus/releases/tag/v0.2.0-rc.1)
+ships separately from Moonlight's prebuilt dependencies. On macOS (Apple Silicon
+or Intel), Windows x64 and Linux x64, qmake runs `setup-deps.py knightbus` with
+Python 3 to fetch the SDK for the target architecture into the build directory.
 The build verifies the pinned SHA-256 before extraction and packages the runtime
 library and notices. Universal Mac builds use both architecture archives.
 Use `CONFIG+=disable-knightbus` to build without USB support or network access
@@ -62,6 +64,11 @@ The ad-hoc Mac release cannot install the privileged USB helper. Ordinary
 streaming works without the service. The Linux SDK targets Ubuntu 24.04
 (glibc 2.39). For older Linux systems, build a compatible SDK locally or
 disable the USB integration.
+
+To run the USB tests, build `app/usb/tests/knightbus.pro` with qmake in a
+separate build directory and run `test-knightbus` there. The optional live-service
+test uses `KNIGHTBUS_TEST_LIBRARY` and `KNIGHTBUS_TEST_ENDPOINT`. Set them only
+for an isolated test service.
 
 ### Windows Build Requirements
 * Qt 6.11 SDK or later (earlier versions may work but are not officially supported)

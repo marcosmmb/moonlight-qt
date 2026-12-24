@@ -42,6 +42,7 @@ class KnightBusManager : public QObject
     Q_PROPERTY(QVariantMap snapshot READ snapshot NOTIFY snapshotChanged)
     Q_PROPERTY(QString errorMessage READ errorMessage NOTIFY errorMessageChanged)
     Q_PROPERTY(QString lastStreamError READ lastStreamError NOTIFY lastStreamErrorChanged)
+    Q_PROPERTY(int maxDevices READ maxDevices CONSTANT)
     Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
 
 public:
@@ -55,6 +56,7 @@ public:
     QVariantMap snapshot() const { return m_snapshot; }
     QString errorMessage() const { return m_errorMessage; }
     QString lastStreamError() const { return m_lastStreamError; }
+    int maxDevices() const;
     bool busy() const { return m_busy; }
     Q_INVOKABLE void setDeviceAllowed(const QVariantMap& device, bool allowed);
     Q_INVOKABLE void refresh();
@@ -70,7 +72,6 @@ signals:
     void lastStreamErrorChanged();
 
 private:
-    friend class KnightBusWorker;
     void finishInspection(const QString& registry, bool selectable, const QString& error);
     QThread m_thread;
     KnightBusWorker* m_worker;

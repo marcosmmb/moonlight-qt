@@ -596,8 +596,6 @@ DEFINES += VERSION_STR=\\\"$$cat(version.txt)\\\"
 
 !disable-knightbus: include(usb/knightbus.pri)
 !isEmpty(KB_PLATFORMS) {
-    SOURCES += usb/knightbus.cpp
-    HEADERS += usb/knightbus.h
     macx {
         KB_LIBRARY.files = $$KB_SDK/lib/libknightbus.dylib
         KB_LIBRARY.path = Contents/Frameworks

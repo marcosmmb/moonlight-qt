@@ -9,4 +9,4 @@ config.tests/*/.qmake.stash
 config.tests/*/Makefile
 /app/knightbus-sdk/
 /app/usb/tests/knightbus-sdk/
-/scripts/__pycache__/
+__pycache__/
