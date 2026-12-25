@@ -155,7 +155,7 @@ Loader {
                 width: parent.width
                 text: {
                     const snapshot = usbSettings.snapshot
-                    if (snapshot.needsUpdate) return qsTr("USB service needs updating.")
+                    if (snapshot.needsUpdate) return qsTr("Incompatible USB library.")
                     if (snapshot.inventoryError) return qsTr("Couldn't read USB devices.")
                     if (!snapshot.inventoryReady) return qsTr("Looking for USB devices…")
                     if ((snapshot.physical || []).length) return qsTr("No compatible USB devices.")

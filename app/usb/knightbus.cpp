@@ -4,6 +4,7 @@
 #include <QDebug>
 #include <QDir>
 #include <QEventLoop>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QNetworkAccessManager>
 #include <QNetworkProxy>
@@ -16,9 +17,14 @@
 #include <exception>
 #include <memory>
 
+#ifdef Q_OS_MACOS
+#include <IOKit/IOKitLib.h>
+#include <Security/SecTask.h>
+#endif
+
 namespace KnightBus {
 
-// Local service and SDK errors --------------------------------------------
+// Embedded SDK errors --------------------------------------------
 
 namespace {
 
@@ -36,21 +42,21 @@ QString errorText(int code)
 {
     switch (code) {
     case KB_INVALID:
-        return tr("Invalid USB service request or response.");
+        return tr("Invalid USB request or response.");
     case KB_STATE:
-        return tr("The USB device or service is in use.");
+        return tr("The USB device or exporter is in use.");
     case KB_UNSUPPORTED:
         return tr("This USB device or operation is unsupported.");
     case KB_UNAVAILABLE:
-        return tr("Could not reach the local USB service.");
+        return tr("Could not initialize USB forwarding.");
     case KB_DENIED:
         return tr("USB device access was denied.");
     case KB_NOT_FOUND:
         return tr("The USB device disconnected. Select it again after reconnecting.");
     case KB_VERSION:
-        return tr("Update the local KnightBus service to match this Moonlight build.");
+        return tr("The USB library is incompatible with this Moonlight build.");
     case KB_DEADLINE:
-        return tr("The USB service did not respond in time.");
+        return tr("The USB operation timed out.");
     case KB_CANCELLED:
         return tr("USB setup was cancelled.");
     case KB_CLEANUP:
@@ -98,28 +104,63 @@ template <typename Operation> auto sdkCall(Operation operation)
 
 Options localOptions()
 {
-    const bool enabled = QSettings().value("usb/enabled", false).toBool();
+    const QSettings settings;
+    const bool enabled = settings.value("usb/enabled", false).toBool();
+    // Portable builds keep the USB identity with the selected settings profile.
+    const auto base = settings.format() == QSettings::IniFormat
+        ? QFileInfo(settings.fileName()).absolutePath()
+        : QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
 #ifdef Q_OS_MACOS
-    return {enabled, QDir::cleanPath(QCoreApplication::applicationDirPath() + "/../Frameworks/libknightbus.dylib"),
-        "/var/run/knightbus/control"};
+    const auto library = QDir::cleanPath(QCoreApplication::applicationDirPath() + "/../Frameworks/libknightbus.dylib");
 #elif defined(Q_OS_WIN)
-    return {enabled, QCoreApplication::applicationDirPath() + "/knightbus.dll", R"(\\.\pipe\knightbus-control)"};
-#else
-#ifdef KNIGHTBUS_SYSTEM_LIBRARY
+    const auto library = QCoreApplication::applicationDirPath() + "/knightbus.dll";
+#elif defined(KNIGHTBUS_SYSTEM_LIBRARY)
     const QString library = QString::fromUtf8(KNIGHTBUS_SYSTEM_LIBRARY);
 #else
     const auto library = QCoreApplication::applicationDirPath() + "/libknightbus.so";
 #endif
-    return {enabled, library,
-        QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation) + "/knightbus/control"};
-#endif
+    return {enabled, library, base.isEmpty() ? QString() : QDir(base).filePath("KnightBus")};
 }
 
-void Client::open(const QString& library, const QString& endpoint)
+#ifdef Q_OS_MACOS
+static bool hasCaptureEntitlement()
 {
+    const auto task = SecTaskCreateFromSelf(nullptr);
+    require(task != nullptr, KB_DENIED);
+    const auto value = SecTaskCopyValueForEntitlement(task, CFSTR("com.apple.vm.device-access"), nullptr);
+    CFRelease(task);
+    const bool allowed = value && CFEqual(value, kCFBooleanTrue);
+    if (value) {
+        CFRelease(value);
+    }
+    return allowed;
+}
+#endif
+
+void Client::open(const QString& library, const QString& stateDirectory, Purpose purpose)
+{
+#ifdef Q_OS_MACOS
+    // macOS rejects ad-hoc signatures carrying the restricted capture entitlement.
+    // Only unentitled builds use the system helper, never retry a denied capture.
+    m_serviceCapture = purpose == Purpose::Export && !hasCaptureEntitlement();
+    if (m_serviceCapture) {
+        try {
+            m_client.open(std::filesystem::u8path(library.toStdString()), "/var/run/knightbus/control");
+        }
+        catch (const knightbus::sdk::error& error) {
+            throw Error {error.code, tr("This Moonlight build needs the KnightBus service for USB capture.")};
+        }
+        return;
+    }
+#else
+    Q_UNUSED(purpose)
+#endif
+    // The SDK creates and protects the final directory itself.
+    require(QDir::isAbsolutePath(stateDirectory)
+        && QDir().mkpath(QFileInfo(stateDirectory).absolutePath()), KB_DENIED);
     sdkCall([&] {
-        m_client.open(
-            std::filesystem::u8path(library.toUtf8().toStdString()), endpoint.toUtf8().toStdString());
+        m_client.open_embedded(std::filesystem::u8path(library.toStdString()),
+            std::filesystem::u8path(stateDirectory.toStdString()));
     });
 }
 
@@ -182,7 +223,7 @@ QJsonArray Inventory::inspect(Client& client, const QJsonArray& physical)
                 next.insert(key, {selectable, m_clock.elapsed() + CacheTtlMs});
             }
             catch (const Error& error) {
-                // Retry unavailable devices next time. Report service failures as errors.
+                // Retry unavailable devices next time. Report SDK failures as errors.
                 if (error.code != KB_STATE && error.code != KB_UNSUPPORTED && error.code != KB_DENIED
                     && error.code != KB_NOT_FOUND) {
                     clear();
@@ -203,6 +244,41 @@ bool sameSelectedDevice(const QJsonObject& selected, const QJsonObject& physical
     return !selected["id"].toString().isEmpty() && selected["vendor"].isDouble()
         && selected["product"].isDouble() && selected["id"] == physical["id"]
         && selected["vendor"] == physical["vendor"] && selected["product"] == physical["product"];
+}
+
+void Client::authorize(const QJsonArray& selected, const Cancelled& cancelled)
+{
+#ifdef Q_OS_MACOS
+    if (m_serviceCapture) {
+        return;
+    }
+    // DeviceCapture needs explicit consent for the current IORegistry entry.
+    // Never prompt while listing devices or for a storage device.
+    const auto physical = physicalDevices();
+    for (const auto& selector : selected) {
+        require(!cancelled(), KB_CANCELLED);
+        QString registry;
+        for (const auto& entry : physical) {
+            const auto device = entry.toObject();
+            if (sameSelectedDevice(selector.toObject(), device)) {
+                registry = device["registry"].toString();
+                break;
+            }
+        }
+        bool valid = false;
+        const auto id = registry.toULongLong(&valid);
+        require(valid && id != 0, KB_NOT_FOUND);
+        require(canForward(registry), KB_UNSUPPORTED);
+        const auto service = IOServiceGetMatchingService(MACH_PORT_NULL, IORegistryEntryIDMatching(id));
+        require(service != IO_OBJECT_NULL, KB_NOT_FOUND);
+        const auto result = IOServiceAuthorize(service, kIOServiceInteractionAllowed);
+        IOObjectRelease(service);
+        require(result == kIOReturnSuccess, KB_DENIED);
+    }
+#else
+    Q_UNUSED(selected)
+    Q_UNUSED(cancelled)
+#endif
 }
 
 // Paired HTTPS identity exchange ------------------------------------------
@@ -394,9 +470,10 @@ void Session::begin(
     require(!cancelled(), KB_CANCELLED);
     require(selected.size() <= MaxDevices, KB_INVALID, tr("Select up to %1 USB devices.").arg(MaxDevices));
 
-    m_client.open(options.library, options.endpoint);
+    m_client.open(options.library, options.stateDirectory, Purpose::Export);
     try {
         const auto identity = exporterIdentity(m_client.hostStatus());
+        m_client.authorize(selected, cancelled);
         require(!cancelled(), KB_CANCELLED);
         const auto importer = exchange(identity);
         require(!cancelled(), KB_CANCELLED);
@@ -541,9 +618,9 @@ public:
         }
 
         try {
-            openLocalService();
+            openHost();
             if (!m_client.hostStatus()["exporter"].toBool()) {
-                throw Error {KB_UNSUPPORTED, tr("The local USB service cannot list devices on this platform.")};
+                throw Error {KB_UNSUPPORTED, tr("USB device discovery is unavailable on this platform.")};
             }
             const auto devices = m_inventory.inspect(m_client, m_client.physicalDevices());
             emit errorChanged({});
@@ -580,7 +657,7 @@ public:
         }
         else {
             try {
-                openLocalService();
+                openHost();
                 selectable = m_client.canForward(registry);
                 if (!selectable) {
                     error = tr("This device cannot be forwarded here.");
@@ -599,10 +676,10 @@ public:
     }
 
 private:
-    void openLocalService()
+    void openHost()
     {
         const auto options = localOptions();
-        m_client.open(options.library, options.endpoint);
+        m_client.open(options.library, options.stateDirectory);
     }
 
     void renew()

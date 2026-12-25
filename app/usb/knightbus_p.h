@@ -28,7 +28,7 @@ struct Options
 {
     bool enabled;
     QString library;
-    QString endpoint;
+    QString stateDirectory;
 };
 
 struct Error
@@ -42,13 +42,15 @@ bool sameSelectedDevice(const QJsonObject& selected, const QJsonObject& physical
 QJsonObject exchangeIdentity(const KnightBusHost& host, const QJsonObject& identity,
     const Cancelled& cancelled, const ValidateIdentity& validate);
 
-// One serialized connection to the local service. USB data stays in KnightBus.
+// Only export needs capture permission. Inventory always runs in-process.
+enum class Purpose { Inventory, Export };
 class Client
 {
 public:
     virtual ~Client() = default;
-    virtual void open(const QString& library, const QString& endpoint);
+    virtual void open(const QString& library, const QString& stateDirectory, Purpose purpose = Purpose::Inventory);
     virtual void close();
+    virtual void authorize(const QJsonArray& selected, const Cancelled& cancelled);
     virtual QJsonObject call(const QStringList& args);
     virtual QJsonObject activity(const QJsonObject& request, const Cancelled& cancelled = {});
 
@@ -59,6 +61,9 @@ public:
 
 private:
     knightbus::sdk::client m_client;
+#ifdef Q_OS_MACOS
+    bool m_serviceCapture = false;
+#endif
 };
 
 class Inventory

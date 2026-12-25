@@ -44,5 +44,6 @@ linux:!android:!config_SL:contains(QT_ARCH, x86_64): KB_SUPPORTED = true
     DEFINES += HAVE_KNIGHTBUS
     SOURCES += $$PWD/knightbus.cpp
     HEADERS += $$PWD/knightbus.h $$PWD/knightbus_p.h
+    macx: LIBS += -framework IOKit -framework Security
     linux: LIBS += -ldl
 }

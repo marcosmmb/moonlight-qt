@@ -39,26 +39,27 @@ private slots:
     void inspectionRetriesDeviceErrors_data();
     void inspectionRetriesDeviceErrors();
     void inspectionRejectsMalformedReply();
-    void inventoryPropagatesServiceFailure();
+    void inventoryPropagatesSdkFailure();
     void rememberedSelectionMatchesPortAndModel();
     void oldSettingsDoNotGrantConsent();
-    void unsupportedHostSkipsService();
+    void unsupportedPeerSkipsLocalSetup();
 
     // Exporter lifecycle
-    void disabledDoesNotContactService();
-    void emptySelectionDoesNotContactService();
+    void disabledDoesNotOpenHost();
+    void emptySelectionDoesNotOpenHost();
     void tooManyDevicesRejectedBeforeSetup();
     void localPrerequisites_data();
     void localPrerequisites();
+    void denialSkipsRemoteSetup();
     void exchangeSendsOnlyPublicIdentity();
     void exportUsesSelectedDevicesAndAuthenticatedPeer();
     void renewAndStopAreIdempotentAfterStop();
     void cancelAfterExchange();
     void cancelDuringExport();
     void failedExportClosesConnection();
-    void locatesRuntimeAndSharedService();
+    void locatesRuntimeAndPrivateState();
     void missingSdkFailsWithoutAProcessCrash();
-    void liveServiceUsesTheRealSdk();
+    void embeddedHostUsesTheRealSdk();
 
     // Paired HTTPS exchange
     void capabilityRequiresPairedHttpsAndKnownVersion();
@@ -66,7 +67,7 @@ private slots:
     void pairedHttpsExchange();
 
     // Settings UI
-    void noServiceHidesSettings();
+    void noSdkHidesSettings();
     void forwardingStartsDisabled();
     void multiSelectWithMouseAndKeyboard();
     void unavailableSelectionCanBeRemoved();
@@ -166,7 +167,7 @@ void TestKnightBus::initTestCase()
     }
 }
 
-// Local service test doubles ----------------------------------------------
+// Embedded SDK test doubles ----------------------------------------------
 
 namespace {
 
@@ -174,12 +175,14 @@ class FakeClient : public Client
 {
 public:
     int opens = 0;
+    Purpose purpose = Purpose::Inventory;
     bool opened = false;
     int inspectionError = KB_OK;
     QJsonValue storage = false;
     QStringList calls;
     QJsonObject lastActivity;
     QJsonObject status = identity();
+    bool denyAccess = false;
     bool failExport = false;
     std::function<void()> onExport;
 
@@ -191,13 +194,21 @@ public:
         status["role"] = "idle";
     }
 
-    void open(const QString&, const QString&) override
+    void open(const QString&, const QString&, Purpose use = Purpose::Inventory) override
     {
+        purpose = use;
         ++opens;
         opened = true;
     }
 
     void close() override { opened = false; }
+
+    void authorize(const QJsonArray&, const Cancelled&) override
+    {
+        if (denyAccess) {
+            throw Error {KB_DENIED, "access denied"};
+        }
+    }
 
     QJsonObject call(const QStringList& args) override
     {
@@ -240,7 +251,7 @@ struct Export
 {
     FakeClient client;
     Session session {client};
-    Options options {true, "/sdk/library", "/service"};
+    Options options {true, "/sdk/library", "/state"};
     QJsonArray devices {Joystick};
     bool cancelled = false;
     QJsonObject sentIdentity;
@@ -326,7 +337,7 @@ void TestKnightBus::inspectionRejectsMalformedReply()
     QVERIFY_THROWS_EXCEPTION(Error, usb.selectable());
 }
 
-void TestKnightBus::inventoryPropagatesServiceFailure()
+void TestKnightBus::inventoryPropagatesSdkFailure()
 {
     Discovery usb;
     usb.client.inspectionError = KB_UNAVAILABLE;
@@ -352,7 +363,7 @@ void TestKnightBus::oldSettingsDoNotGrantConsent()
     QVERIFY(manager.selectedDevices().isEmpty());
 }
 
-void TestKnightBus::unsupportedHostSkipsService()
+void TestKnightBus::unsupportedPeerSkipsLocalSetup()
 {
     KnightBusManager manager;
     manager.setEnabled(true);
@@ -366,7 +377,7 @@ void TestKnightBus::unsupportedHostSkipsService()
 
 // Export setup, cancellation and cleanup ----------------------------------
 
-void TestKnightBus::disabledDoesNotContactService()
+void TestKnightBus::disabledDoesNotOpenHost()
 {
     Export usb;
     usb.options.enabled = false;
@@ -376,7 +387,7 @@ void TestKnightBus::disabledDoesNotContactService()
     QVERIFY(!usb.session.active());
 }
 
-void TestKnightBus::emptySelectionDoesNotContactService()
+void TestKnightBus::emptySelectionDoesNotOpenHost()
 {
     Export usb;
     usb.devices = {};
@@ -416,10 +427,21 @@ void TestKnightBus::localPrerequisites()
     QCOMPARE(usb.client.calls, QStringList {"host-status"});
 }
 
+void TestKnightBus::denialSkipsRemoteSetup()
+{
+    Export usb;
+    usb.client.denyAccess = true;
+    QVERIFY_THROWS_EXCEPTION(Error, usb.start());
+    QVERIFY(usb.sentIdentity.isEmpty());
+    QVERIFY(!usb.client.opened);
+    QVERIFY(!usb.session.active());
+}
+
 void TestKnightBus::exchangeSendsOnlyPublicIdentity()
 {
     Export usb;
     usb.start();
+    QCOMPARE(usb.client.purpose, Purpose::Export);
     QCOMPARE(usb.sentIdentity, identity());
     usb.session.stop();
 }
@@ -485,17 +507,17 @@ void TestKnightBus::failedExportClosesConnection()
     QVERIFY(!usb.client.calls.contains("lease-grant"));
 }
 
-// SDK loading and live service --------------------------------------------
+// SDK loading and embedded host --------------------------------------------
 
-void TestKnightBus::locatesRuntimeAndSharedService()
+void TestKnightBus::locatesRuntimeAndPrivateState()
 {
     const auto settings = localOptions();
+    QVERIFY(QDir::isAbsolutePath(settings.stateDirectory));
+    QCOMPARE(QFileInfo(settings.stateDirectory).fileName(), QString("KnightBus"));
 #ifdef Q_OS_MACOS
     QCOMPARE(settings.library, QDir::cleanPath(QCoreApplication::applicationDirPath() + "/../Frameworks/libknightbus.dylib"));
-    QCOMPARE(settings.endpoint, QString("/var/run/knightbus/control"));
 #elif defined(Q_OS_WIN)
     QCOMPARE(settings.library, QCoreApplication::applicationDirPath() + "/knightbus.dll");
-    QCOMPARE(settings.endpoint, QString(R"(\\.\pipe\knightbus-control)"));
 #else
 #ifdef KNIGHTBUS_SYSTEM_LIBRARY
     QCOMPARE(settings.library, QString::fromUtf8(KNIGHTBUS_SYSTEM_LIBRARY));
@@ -503,27 +525,32 @@ void TestKnightBus::locatesRuntimeAndSharedService()
 #else
     QCOMPARE(settings.library, QCoreApplication::applicationDirPath() + "/libknightbus.so");
 #endif
-    QCOMPARE(settings.endpoint,
-        QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation) + "/knightbus/control");
 #endif
 }
 
 void TestKnightBus::missingSdkFailsWithoutAProcessCrash()
 {
     Client client;
-    QVERIFY_THROWS_EXCEPTION(Error, client.open("/missing/libknightbus.dylib", "/missing/service"));
+    QVERIFY_THROWS_EXCEPTION(Error, client.open("/missing/libknightbus.dylib", QDir::tempPath() + "/missing-state"));
     client.close();
 }
 
-void TestKnightBus::liveServiceUsesTheRealSdk()
+void TestKnightBus::embeddedHostUsesTheRealSdk()
 {
     const auto library = qEnvironmentVariable("KNIGHTBUS_TEST_LIBRARY");
-    const auto endpoint = qEnvironmentVariable("KNIGHTBUS_TEST_ENDPOINT");
-    if (library.isEmpty() || endpoint.isEmpty()) {
-        QSKIP("Set SDK and isolated daemon paths to run the real service smoke test");
+    if (library.isEmpty()) {
+        QSKIP("Set KNIGHTBUS_TEST_LIBRARY to exercise the embedded SDK");
     }
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const auto state = directory.filePath("USB state");
     Client client;
-    client.open(library, endpoint);
+    client.open(library, state);
+    const auto fingerprint = client.hostStatus()["fingerprint"].toString();
+    QVERIFY(!fingerprint.isEmpty());
+    client.close();
+    client.open(library, state);
+    QCOMPARE(client.hostStatus()["fingerprint"].toString(), fingerprint);
     const auto info = client.call({"info"});
     QCOMPARE(info["version"].toInt(), int(KB_CONTROL_VERSION));
     QVERIFY(info["epoch"].isString());
@@ -826,7 +853,7 @@ static QVariantMap blockedDevice()
     return blocked;
 }
 
-void TestKnightBus::noServiceHidesSettings()
+void TestKnightBus::noSdkHidesSettings()
 {
     SettingsPage ui;
     ui.load(false);
@@ -934,11 +961,11 @@ void TestKnightBus::inventoryMessages()
     ui.showDevices({});
     QCOMPARE(status->property("text").toString(), QString("No USB devices connected."));
 
-    ui.bus.setSnapshot({{"inventoryReady", false}, {"inventoryError", "Incompatible local service"},
+    ui.bus.setSnapshot({{"inventoryReady", false}, {"inventoryError", "Incompatible SDK"},
         {"needsUpdate", true}});
     QVERIFY(status->property("visible").toBool());
-    QCOMPARE(status->property("text").toString(), QString("USB service needs updating."));
-    ui.bus.setSnapshot({{"inventoryReady", false}, {"inventoryError", "Service unavailable"},
+    QCOMPARE(status->property("text").toString(), QString("Incompatible USB library."));
+    ui.bus.setSnapshot({{"inventoryReady", false}, {"inventoryError", "Library unavailable"},
         {"needsUpdate", false}});
     QCOMPARE(status->property("text").toString(), QString("Couldn't read USB devices."));
     ui.showDevices({Joystick.toVariantMap()});

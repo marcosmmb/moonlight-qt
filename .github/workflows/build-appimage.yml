@@ -176,12 +176,12 @@ jobs:
           make -j$(nproc)
           sudo make install_sw
 
-      # The published rc.1 SDK requires newer glibc than the AppImage baseline.
+      # Build the embedded activity SDK on the AppImage glibc baseline.
       - name: Checkout KnightBus
         uses: actions/checkout@v7
         with:
           repository: marcosmmb/knightbus
-          ref: 4ce9d2021ec222a868af43ffacbc095cf494ed1e # v0.2.0-rc.1
+          ref: 2436e7b378ed44127c6750aeec3c1c4a7fc5774d
           path: deps/knightbus
           persist-credentials: false
 
