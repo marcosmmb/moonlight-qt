@@ -58,10 +58,13 @@ Use a fresh build directory when changing SDKs or disabling USB support.
   search path, add its `lib/pkgconfig` directory to `PKG_CONFIG_PATH`.
   Moonlight loads the library from that installation on demand.
 - **Private builds** can set `KNIGHTBUS_SDK_DIR` to an SDK directory to override
-  detection and bundle the runtime and notices. Use a build with
-  `kb_application_open`. The first release candidate predates this API.
-  The dependency packages and Linux AppImage build use the same
-  [pinned SDK source](https://github.com/marcosmmb/knightbus/tree/073e881ea09a1aeea581e4a80e40f93f7785f20b).
+  detection and bundle the runtime and notices. Use the [KnightBus v0.2.0-rc.2 SDK](https://github.com/marcosmmb/knightbus/releases/tag/v0.2.0-rc.2)
+  or a compatible later release. On Linux, set this variable when using
+  the rc.2 archive directly because it lacks pkg-config metadata.
+
+Windows and macOS dependency builds download the published rc.2 SDKs.
+The Linux AppImage builds the same release from its pinned source commit
+on Ubuntu 22.04 because the published library requires glibc 2.38 or later.
 
 KnightBus discovers devices in process and chooses the capture host before export.
 Enable forwarding in USB Settings and choose the devices to share. The host

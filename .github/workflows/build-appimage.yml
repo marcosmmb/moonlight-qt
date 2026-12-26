@@ -176,12 +176,12 @@ jobs:
           make -j$(nproc)
           sudo make install_sw
 
-      # Build the embedded activity SDK on the AppImage glibc baseline.
+      # The rc.2 Linux binary requires GLIBC_2.38. Build the release on Ubuntu 22.04.
       - name: Checkout KnightBus
         uses: actions/checkout@v7
         with:
           repository: marcosmmb/knightbus
-          ref: 073e881ea09a1aeea581e4a80e40f93f7785f20b
+          ref: 64d633cf24948dd5bfd31cac184177d3b705d93b # v0.2.0-rc.2
           path: deps/knightbus
           persist-credentials: false
 
