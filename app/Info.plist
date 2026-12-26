@@ -4,6 +4,8 @@
 <dict>
 	<key>GCSupportsGameMode</key>
 	<true/>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>Moonlight needs access to unmount the USB drive you choose to share with your paired host.</string>
 	<key>CFBundleExecutable</key>
 	<string>Moonlight</string>
 	<key>LSSupportsGameMode</key>

@@ -1810,17 +1810,6 @@ bool Session::startConnectionAsync()
         return false;
     }
 
-#ifdef HAVE_KNIGHTBUS
-    {
-        QReadLocker locker(&m_Computer->lock);
-        if (m_Computer->pairState == NvComputer::PS_PAIRED && !m_Computer->serverCert.isNull()) {
-            if (auto usb = KnightBusManager::instance()) {
-                usb->streamStarted(KnightBusHost{m_Computer->activeAddress.address(), m_Computer->activeHttpsPort,
-                    m_Computer->serverCert, IdentityManager::get()->getSslConfig(), m_Computer->knightBusProtocolVersion});
-            }
-        }
-    }
-#endif
     emit connectionStarted();
     return true;
 }
@@ -1931,6 +1920,24 @@ void Session::dispatchDeferredCleanup()
     QThreadPool::globalInstance()->start(new DeferredSessionCleanupTask(this));
 }
 
+#ifdef HAVE_KNIGHTBUS
+static bool confirmStorage(SDL_Window* parent, const QString& message, const QString& cancel, const QString& accept)
+{
+    const auto title = Session::tr("USB storage").toUtf8();
+    const auto text = message.toUtf8();
+    const auto cancelText = cancel.toUtf8();
+    const auto acceptText = accept.toUtf8();
+    const SDL_MessageBoxButtonData buttons[] = {
+        {SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT | SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, cancelText.constData()},
+        {0, 1, acceptText.constData()}
+    };
+    const SDL_MessageBoxData box = {SDL_MESSAGEBOX_WARNING, parent, title.constData(), text.constData(),
+                                    SDL_arraysize(buttons), buttons, nullptr};
+    int choice = 0;
+    return SDL_ShowMessageBox(&box, &choice) == 0 && choice == 1;
+}
+#endif
+
 void Session::exec()
 {
     // If the connection failed, clean up and abort the connection.
@@ -1944,6 +1951,37 @@ void Session::exec()
     // we've emitted from the async connection thread.
     QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
     QCoreApplication::sendPostedEvents();
+
+#ifdef HAVE_KNIGHTBUS
+    auto usb = KnightBusManager::instance();
+    const bool quitAfter = m_Preferences->quitAppAfter;
+    bool sharingStorage = false;
+    if (usb) {
+        KnightBusHost host;
+        {
+            QReadLocker locker(&m_Computer->lock);
+            if (m_Computer->pairState == NvComputer::PS_PAIRED && !m_Computer->serverCert.isNull()) {
+                host = {m_Computer->activeAddress.address(), m_Computer->activeHttpsPort,
+                        m_Computer->serverCert, IdentityManager::get()->getSslConfig(), m_Computer->knightBusProtocolVersion};
+            }
+        }
+        const auto storage = usb->takeStorage();
+        if (!host.certificate.isNull()) {
+            if (!storage.isEmpty() && host.protocolVersion == KnightBusCapability::ProtocolVersion) {
+                const auto name = storage.value("name").toString().simplified();
+                sharingStorage = confirmStorage(nullptr,
+                    tr("Unmount all volumes on %1 and share the drive with %2 for this stream? "
+                       "Close local files first. Eject the drive in Windows before disconnecting. "
+                       "Interrupting a write can corrupt data.").arg(name.isEmpty() ? tr("this drive") : name, host.address),
+                    tr("Keep local"), tr("Unmount and share"));
+                if (sharingStorage) {
+                    host.storage = storage;
+                }
+            }
+            usb->streamStarted(host);
+        }
+    }
+#endif
 
     int x, y, width, height;
     getWindowDimensions(m_StreamConfig.width, m_StreamConfig.height, false, x, y, width, height);
@@ -2113,6 +2151,16 @@ void Session::exec()
     // because we want to suspend all Qt processing until the stream is over.
     SDL_Event event;
     for (;;) {
+#ifdef HAVE_KNIGHTBUS
+        if (sharingStorage) {
+            const auto error = usb->lastStreamError();
+            if (!error.isEmpty()) {
+                sharingStorage = false;
+                SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, tr("USB storage").toUtf8().constData(),
+                                         error.toUtf8().constData(), m_Window);
+            }
+        }
+#endif
 #if SDL_VERSION_ATLEAST(2, 0, 18) && !defined(STEAM_LINK)
         // SDL 2.0.18 has a proper wait event implementation that uses platform
         // support to block on events rather than polling on Windows, macOS, X11,
@@ -2146,6 +2194,16 @@ void Session::exec()
 #endif
         switch (event.type) {
         case SDL_QUIT:
+#ifdef HAVE_KNIGHTBUS
+            if (sharingStorage && !confirmStorage(m_Window,
+                    tr("Eject the USB drive in Windows and wait for safe removal before disconnecting. "
+                       "If it is still in use, keep streaming."),
+                    tr("Keep streaming"), tr("Ejected or never attached — disconnect"))) {
+                m_ShouldExit = false;
+                m_Preferences->quitAppAfter = quitAfter;
+                break;
+            }
+#endif
             SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                         "Quit event received");
             goto DispatchDeferredCleanup;

@@ -80,12 +80,15 @@ QJsonObject decode(const std::string& bytes)
     return reply.object();
 }
 
-template <typename Operation> auto sdkCall(Operation operation)
+template <typename Operation> auto sdkCall(Operation operation, bool storage = false)
 {
     try {
         return operation();
     }
     catch (const knightbus::sdk::error& error) {
+        if (storage && (error.code == KB_STATE || error.code == KB_DENIED)) {
+            throw Error {error.code, tr("Could not share the drive. Close local files and check removable volume access.")};
+        }
         throw Error {error.code, errorText(error.code)};
     }
 }
@@ -168,24 +171,27 @@ QString newNonce()
     return QString::fromLatin1(nonce.toHex());
 }
 
-QByteArray requestBody(const QJsonObject& identity, const QString& nonce)
+QByteArray requestBody(const QJsonObject& identity, const QString& nonce, bool storage)
 {
     const QJsonObject exporter {
         {"certificate", identity["certificate"]}, {"fingerprint", identity["fingerprint"]}};
-    const QJsonObject body {
+    QJsonObject body {
         {"version", ProtocolVersion},
         {"nonce", nonce},
         {"exporter", exporter},
         {"usb_port", UsbPort},
         {"control_port", ControlPort},
     };
+    if (storage) {
+        body.insert("storage", true);
+    }
     return QJsonDocument(body).toJson(QJsonDocument::Compact);
 }
 
 // Only the certificate pinned while pairing can authorize this request,
 // including when the OS already trusts a different peer certificate.
 QByteArray readPinnedResponse(
-    QNetworkReply& reply, const QSslCertificate& certificate, const Cancelled& cancelled)
+    QNetworkReply& reply, const QSslCertificate& certificate, const Cancelled& cancelled, bool storage)
 {
     reply.setReadBufferSize(MaxResponseBytes + 1);
     QEventLoop loop;
@@ -241,6 +247,7 @@ QByteArray readPinnedResponse(
         tr("The host's certificate does not match the paired identity."));
     const int status = reply.attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     require(status != 404 && status != 501, tr("This host does not support automatic USB setup."));
+    require(!storage || status != 403, tr("The host refused USB forwarding. Check the host's USB storage setting."));
     require(status == 200 && reply.error() == QNetworkReply::NoError, tr("The host rejected USB setup."));
     return response;
 }
@@ -260,11 +267,14 @@ QJsonObject requestIdentity(
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
     request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
     const auto nonce = newNonce();
-    std::unique_ptr<QNetworkReply> reply(nam.post(request, requestBody(identity, nonce)));
-    const auto response = readPinnedResponse(*reply, host.certificate, cancelled);
+    std::unique_ptr<QNetworkReply> reply(nam.post(request, requestBody(identity, nonce, !host.storage.isEmpty())));
+    const auto response = readPinnedResponse(*reply, host.certificate, cancelled, !host.storage.isEmpty());
     const auto object = QJsonDocument::fromJson(response).object();
     require(object["version"].toInt() == ProtocolVersion && object["nonce"].toString() == nonce,
         tr("The host returned an invalid USB identity."));
+    if (!host.storage.isEmpty()) {
+        require(object["storage"].toBool(), tr("The host did not accept USB storage."));
+    }
     return object["importer"].toObject();
 }
 
@@ -314,7 +324,13 @@ KnightBusManager* managerInstance = nullptr;
 QVariantList loadDevices()
 {
     const auto bytes = QSettings().value("usb/devices").toByteArray();
-    return QJsonDocument::fromJson(bytes).array().toVariantList();
+    QVariantList devices;
+    for (const auto& entry : QJsonDocument::fromJson(bytes).array()) {
+        if (!entry.toObject().contains("storage")) {
+            devices.append(entry.toVariant());
+        }
+    }
+    return devices;
 }
 
 void saveDevices(const QVariantList& devices)
@@ -370,7 +386,10 @@ public:
             emit streamErrorChanged(tr("USB forwarding unavailable: this host does not support it."));
             return;
         }
-        const auto selected = QJsonArray::fromVariantList(loadDevices());
+        auto selected = QJsonArray::fromVariantList(loadDevices());
+        if (!host.storage.isEmpty()) {
+            selected.append(QJsonObject::fromVariantMap(host.storage));
+        }
         if (selected.isEmpty()) {
             return;
         }
@@ -392,7 +411,14 @@ public:
         try {
             const auto models = selectedModels(selected);
             openSession(m_session, options, KB_EXPORT);
+#ifdef KB_MANAGED_STORAGE
+            const auto registry = host.storage.value("registry").toString().toULongLong();
+            require(host.storage.isEmpty() || registry != 0, KB_INVALID);
+            sdkCall([&] { m_session.share(models, UsbPort, ControlPort, exchange, cancelled, failed, registry); }, registry != 0);
+#else
+            require(host.storage.isEmpty(), KB_VERSION);
             sdkCall([&] { m_session.share(models, UsbPort, ControlPort, exchange, cancelled, failed); });
+#endif
         }
         catch (const Error& error) {
             failStream(error);
@@ -411,7 +437,21 @@ public:
             openInventory();
             QVariantList devices;
             for (const auto& device : sdkCall([&] { return m_session.inventory(); })) {
-                devices.append(displayDevice(device));
+                auto row = displayDevice(device);
+#ifdef KB_MANAGED_STORAGE
+                if (!device.selectable) {
+                    try {
+                        if (m_session.storage_candidate(device.registry)) {
+                            row["storage"] = true;
+                            row["selectable"] = true;
+                        }
+                    }
+                    catch (const knightbus::sdk::error&) {
+                        // A drive disappearing during inspection must not hide other devices.
+                    }
+                }
+#endif
+                devices.append(row);
             }
             emit errorChanged({});
             emit snapshotChanged({
@@ -437,7 +477,7 @@ public:
         emit busyChanged(false);
     }
 
-    void inspect(const QString& registry)
+    void inspect(const QString& registry, bool storage)
     {
         bool selectable = false;
         QString error;
@@ -450,7 +490,14 @@ public:
                 bool valid = false;
                 const auto id = registry.toULongLong(&valid);
                 require(valid, KB_INVALID);
-                selectable = sdkCall([&] { return m_session.can_forward(id); });
+                selectable = sdkCall([&] {
+#ifdef KB_MANAGED_STORAGE
+                    if (storage) {
+                        return m_session.storage_candidate(id);
+                    }
+#endif
+                    return !storage && m_session.can_forward(id);
+                });
                 if (!selectable) {
                     error = tr("This device cannot be forwarded here.");
                 }
@@ -506,9 +553,13 @@ KnightBusManager::KnightBusManager(QObject* parent)
         emit errorMessageChanged();
     });
     connect(m_worker, &KnightBusWorker::streamErrorChanged, this, [this](const QString& message) {
-        m_lastStreamError = message;
-        emit lastStreamErrorChanged();
-    });
+        // The SDL loop runs without pumping queued Qt signals.
+        {
+            QMutexLocker locker(&m_errorLock);
+            m_lastStreamError = message;
+        }
+        QMetaObject::invokeMethod(this, &KnightBusManager::lastStreamErrorChanged, Qt::QueuedConnection);
+    }, Qt::DirectConnection);
     connect(&m_thread, &QThread::finished, m_worker, &QObject::deleteLater);
     m_thread.setObjectName("KnightBus management");
     m_thread.start();
@@ -540,7 +591,22 @@ bool KnightBusManager::enabled() const
 
 QVariantList KnightBusManager::selectedDevices() const
 {
-    return loadDevices();
+    auto devices = loadDevices();
+    if (!m_storage.isEmpty()) {
+        devices.append(m_storage);
+    }
+    return devices;
+}
+
+QVariantMap KnightBusManager::takeStorage()
+{
+    if (m_storage.isEmpty()) {
+        return {};
+    }
+    auto device = m_storage;
+    m_storage.clear();
+    emit preferencesChanged();
+    return enabled() ? device : QVariantMap {};
 }
 
 void KnightBusManager::setEnabled(bool enabled)
@@ -548,6 +614,7 @@ void KnightBusManager::setEnabled(bool enabled)
     // Save the setting before cancelling pending stream setup.
     QSettings().setValue("usb/enabled", enabled);
     m_pendingDevice.clear();
+    m_storage.clear();
     streamStopped();
     emit preferencesChanged();
 }
@@ -559,9 +626,14 @@ void KnightBusManager::finishInspection(const QString& registry, bool selectable
     }
     if (selectable) {
         auto devices = loadDevices();
-        if (devices.size() < MaxDevices && !devices.contains(m_pendingDevice)) {
-            devices.append(m_pendingDevice);
-            saveDevices(devices);
+        if (selectedDevices().size() < MaxDevices && !devices.contains(m_pendingDevice)) {
+            if (m_pendingDevice.value("storage").toBool()) {
+                m_storage = m_pendingDevice;
+            }
+            else {
+                devices.append(m_pendingDevice);
+                saveDevices(devices);
+            }
             streamStopped();
             emit preferencesChanged();
         }
@@ -573,6 +645,11 @@ void KnightBusManager::finishInspection(const QString& registry, bool selectable
 
 void KnightBusManager::setDeviceAllowed(const QVariantMap& device, bool allowed)
 {
+    if (!allowed && !m_storage.isEmpty() && device.value("registry") == m_storage.value("registry")) {
+        m_storage.clear();
+        emit preferencesChanged();
+        return;
+    }
     auto devices = loadDevices();
     for (auto entry = devices.begin(); entry != devices.end(); ++entry) {
         const auto saved = entry->toMap();
@@ -586,7 +663,9 @@ void KnightBusManager::setDeviceAllowed(const QVariantMap& device, bool allowed)
             return;
         }
     }
-    if (!allowed || m_busy || devices.size() >= MaxDevices
+    const bool storage = device.value("storage").toBool();
+    if (!allowed || !enabled() || m_busy || selectedDevices().size() >= MaxDevices
+        || (storage && !m_storage.isEmpty())
         || !m_snapshot["physical"].toList().contains(device)) {
         return;
     }
@@ -595,7 +674,7 @@ void KnightBusManager::setDeviceAllowed(const QVariantMap& device, bool allowed)
     emit busyChanged();
     const auto registry = device["registry"].toString();
     QMetaObject::invokeMethod(
-        m_worker, [this, registry] { m_worker->inspect(registry); }, Qt::QueuedConnection);
+        m_worker, [this, registry, storage] { m_worker->inspect(registry, storage); }, Qt::QueuedConnection);
 }
 
 void KnightBusManager::refresh()
@@ -608,8 +687,16 @@ void KnightBusManager::refresh()
     QMetaObject::invokeMethod(m_worker, [this] { m_worker->refresh(); }, Qt::QueuedConnection);
 }
 
+QString KnightBusManager::lastStreamError() const
+{
+    QMutexLocker locker(&m_errorLock);
+    return m_lastStreamError;
+}
+
 void KnightBusManager::streamStarted(const KnightBusHost& host)
 {
+    QMutexLocker locker(&m_errorLock);
+    m_lastStreamError.clear();
     const quint64 revision = m_generation.fetch_add(1) + 1;
     QMetaObject::invokeMethod(
         m_worker, [this, host, revision] { m_worker->start(host, revision); }, Qt::QueuedConnection);

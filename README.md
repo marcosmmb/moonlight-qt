@@ -62,7 +62,9 @@ Use a fresh build directory when changing SDKs or disabling USB support.
   or a compatible later release. On Linux, set this variable when using
   the rc.2 archive directly because it lacks pkg-config metadata.
 
-Windows and macOS dependency builds download the published rc.2 SDKs.
+Windows dependency builds download the published rc.2 SDK. The macOS
+dependency build pins the KnightBus source revision with one-session storage
+approval until a release includes it. Older SDKs still support ordinary devices.
 The Linux AppImage builds the same release from its pinned source commit
 on Ubuntu 22.04 because the published library requires glibc 2.38 or later.
 
@@ -80,6 +82,26 @@ for capture only. A denied permission request never falls back to the service.
 Windows export requires UsbDk. Standard users also need the KnightBus service.
 Linux requires access to the kernel USB/IP host
 interface. Use a non-storage device and keep a local input device available.
+
+### Sharing a USB drive from a Mac
+
+Enable USB forwarding and storage requests on the paired Windows host. In
+Moonlight's USB Settings, select one drive for the next stream. Look for the
+USB device or enclosure name, which may differ from the Finder volume name.
+Storage selections are never saved. Close files on **all** its volumes. When
+the stream starts, check the drive and host before choosing **Unmount and
+share**. Choose **Keep local** to stream without sharing that drive.
+
+The SDK asks macOS for a clean unmount only after the host accepts storage.
+Busy drives, synthesized APFS layouts and bridges with multiple disks are
+unsupported. Automatic unmount requires a unique partition UUID.
+
+**Eject the drive in Windows and wait for safe removal before disconnecting.**
+The disconnect reminder cannot verify Windows has finished writing. A dropped
+connection can corrupt data. If the drive stays unmounted after a stream or
+failed setup, remount it in Disk Utility once sharing has stopped.
+
+### USB tests
 
 To run the USB tests, build `app/usb/tests/knightbus.pro` with qmake in a
 separate build directory and run `test-knightbus` there. Set

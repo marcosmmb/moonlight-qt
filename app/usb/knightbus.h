@@ -14,6 +14,7 @@ inline int negotiatedVersion(const QString& advertised, bool https, bool pinned,
 }
 
 #ifdef HAVE_KNIGHTBUS
+#include <QMutex>
 #include <QObject>
 #include <QThread>
 #include <QSslCertificate>
@@ -30,6 +31,7 @@ struct KnightBusHost
     QSslCertificate certificate = QSslCertificate();
     QSslConfiguration clientIdentity;
     int protocolVersion = 0;
+    QVariantMap storage = {}; // One live drive, approved for this stream only.
 };
 
 class KnightBusWorker;
@@ -55,11 +57,13 @@ public:
     void setEnabled(bool enabled);
     QVariantMap snapshot() const { return m_snapshot; }
     QString errorMessage() const { return m_errorMessage; }
-    QString lastStreamError() const { return m_lastStreamError; }
+    QString lastStreamError() const;
     int maxDevices() const;
     bool busy() const { return m_busy; }
     Q_INVOKABLE void setDeviceAllowed(const QVariantMap& device, bool allowed);
     Q_INVOKABLE void refresh();
+    // Take the pending choice once, on the UI thread, before asking for consent.
+    QVariantMap takeStorage();
     // Safe from any thread. Stopping also cancels pending setup.
     void streamStarted(const KnightBusHost& host);
     void streamStopped();
@@ -78,9 +82,11 @@ private:
     std::atomic<quint64> m_generation { 0 };
     QVariantMap m_snapshot;
     QString m_errorMessage;
+    mutable QMutex m_errorLock;
     QString m_lastStreamError;
     bool m_busy = false;
     QVariantMap m_pendingDevice;
+    QVariantMap m_storage;
 };
 
 #endif

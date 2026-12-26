@@ -58,6 +58,7 @@ private slots:
     void noSdkHidesSettings();
     void forwardingStartsDisabled();
     void multiSelectWithMouseAndKeyboard();
+    void selectOneLiveDrive();
     void unavailableSelectionCanBeRemoved();
     void inventoryMessages();
 };
@@ -210,7 +211,11 @@ void TestKnightBus::oldSettingsDoNotGrantConsent()
 {
     QSettings().setValue("usb/options", "{\"enabled\":true}");
     QSettings().setValue("usb/hosts/old", "{\"enabled\":true}");
+    auto drive = Joystick;
+    drive["storage"] = true;
+    QSettings().setValue("usb/devices", QJsonDocument(QJsonArray{drive}).toJson());
     KnightBusManager manager;
+    QVERIFY(manager.takeStorage().isEmpty());
     QVERIFY(!manager.enabled());
     QVERIFY(manager.selectedDevices().isEmpty());
 }
@@ -379,7 +384,13 @@ private:
             return QByteArray(MaxResponseBytes + 1, 'x');
         }
         QJsonObject reply {{"version", 1}, {"nonce", request["nonce"]}, {"importer", identity()}};
-        if (scenario == "nonce") {
+        if (scenario == "storage") {
+            reply["storage"] = true;
+        }
+        else if (scenario == "invalid-storage") {
+            reply["storage"] = "true";
+        }
+        else if (scenario == "nonce") {
             reply["nonce"] = "wrong";
         }
         else if (scenario == "version") {
@@ -402,12 +413,21 @@ private:
         QCOMPARE(request["nonce"].toString().size(), 64);
         QCOMPARE(request["usb_port"].toInt(), 3337);
         QCOMPARE(request["control_port"].toInt(), 3338);
+        if (scenario.contains("storage")) {
+            QCOMPARE(request["storage"].toBool(), true);
+        }
+        else {
+            QVERIFY(!request.contains("storage"));
+        }
         if (scenario == "timeout" || scenario == "cancel") {
             return;
         }
 
         QByteArray status = "200 OK";
-        if (scenario == "unsupported") {
+        if (scenario == "denied-storage") {
+            status = "403 Forbidden";
+        }
+        else if (scenario == "unsupported") {
             status = "404 Not Found";
         }
         else if (scenario == "redirect") {
@@ -439,6 +459,10 @@ void TestKnightBus::pairedHttpsExchange_data()
 {
     QTest::addColumn<QString>("expectedError");
     QTest::newRow("success") << QString();
+    QTest::newRow("storage") << QString();
+    QTest::newRow("no-storage-ack") << QString("did not accept");
+    QTest::newRow("invalid-storage") << QString("did not accept");
+    QTest::newRow("denied-storage") << QString("storage setting");
     QTest::newRow("pin") << QString("certificate");
     QTest::newRow("unsupported") << QString("does not support");
     QTest::newRow("redirect") << QString("rejected");
@@ -456,7 +480,10 @@ void TestKnightBus::pairedHttpsExchange()
     MockKnightBusHost server;
     server.scenario = QTest::currentDataTag();
     QVERIFY(server.listen(QHostAddress::LocalHost));
-    const auto host = server.pairedHost();
+    auto host = server.pairedHost();
+    if (server.scenario.contains("storage")) {
+        host.storage = {{"registry", "12345"}};
+    }
     const auto localIdentity = identity();
     QJsonObject result;
     QString failure;
@@ -480,7 +507,7 @@ void TestKnightBus::pairedHttpsExchange()
     }
     QTRY_VERIFY_WITH_TIMEOUT(done.load(), ExchangeTimeoutMs + 3000);
     worker->wait();
-    if (server.scenario == "success") {
+    if (expectedError.isEmpty()) {
         QVERIFY2(failure.isEmpty(), qPrintable(failure));
         QCOMPARE(result, identity());
         QVERIFY(server.clientCertificateSeen);
@@ -599,6 +626,39 @@ void TestKnightBus::forwardingStartsDisabled()
     QVERIFY(!ui.enabled->property("checked").toBool());
     QVERIFY(!ui.picker->property("enabled").toBool());
     QCOMPARE(ui.label(), QString("Select USB devices"));
+    QVERIFY(ui.warnings.isEmpty());
+}
+
+void TestKnightBus::selectOneLiveDrive()
+{
+    SettingsPage ui;
+    ui.load();
+    auto drive = Joystick.toVariantMap();
+    drive["storage"] = true;
+    auto second = drive;
+    second["registry"] = "222";
+    second["id"] = "333";
+    ui.showDevices({drive, second});
+    ui.openPicker();
+    auto notice = ui.page->findChild<QQuickItem*>("usbStorageNotice");
+    QVERIFY(notice);
+    QVERIFY(!notice->isVisible());
+    const auto name = "usbDevice-" + drive["registry"].toString();
+    QTRY_VERIFY(findItem(ui.choices, name));
+    auto first = findItem(ui.choices, name);
+    QTest::mouseClick(&ui.window, Qt::LeftButton, Qt::NoModifier,
+        first->mapToScene(first->boundingRect().center()).toPoint());
+    QTRY_COMPARE(ui.selectedCount(), 1);
+    QTRY_VERIFY(notice->isVisible());
+    QTRY_VERIFY(findItem(ui.choices, "usbDevice-222"));
+    QVERIFY(!findItem(ui.choices, "usbDevice-222")->isEnabled());
+
+    // A replacement on the same port must not inherit the pending selection.
+    drive["registry"] = "444";
+    ui.showDevices({drive});
+    QTRY_COMPARE(ui.deviceCount(), 2);
+    QTRY_VERIFY(findItem(ui.choices, "usbDevice-444"));
+    QVERIFY(!findItem(ui.choices, "usbDevice-444")->property("checked").toBool());
     QVERIFY(ui.warnings.isEmpty());
 }
 
