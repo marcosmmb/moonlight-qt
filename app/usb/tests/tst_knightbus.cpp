@@ -34,29 +34,17 @@ private slots:
     void initTestCase();
 
     // Discovery and consent
-    void inspectionCacheFollowsDeviceLifetime();
-    void storageIsNeverSelectable();
-    void inspectionRetriesDeviceErrors_data();
-    void inspectionRetriesDeviceErrors();
-    void inspectionRejectsMalformedReply();
-    void inventoryPropagatesSdkFailure();
+    void deviceRoundTripPreservesWideIds();
+    void malformedSelections_data();
+    void malformedSelections();
     void rememberedSelectionMatchesPortAndModel();
     void oldSettingsDoNotGrantConsent();
     void unsupportedPeerSkipsLocalSetup();
 
     // Exporter lifecycle
-    void disabledDoesNotOpenHost();
-    void emptySelectionDoesNotOpenHost();
-    void tooManyDevicesRejectedBeforeSetup();
-    void localPrerequisites_data();
-    void localPrerequisites();
-    void denialSkipsRemoteSetup();
-    void exchangeSendsOnlyPublicIdentity();
-    void exportUsesSelectedDevicesAndAuthenticatedPeer();
-    void stopClosesOnlyOnce();
-    void cancelAfterExchange();
-    void cancelDuringExport();
-    void failedExportClosesConnection();
+    void inactiveStreamSkipsSetup_data();
+    void inactiveStreamSkipsSetup();
+    void oversizedSelectionSkipsSetup();
     void locatesRuntimeAndPrivateState();
     void missingSdkFailsWithoutAProcessCrash();
     void embeddedHostUsesTheRealSdk();
@@ -167,169 +155,45 @@ void TestKnightBus::initTestCase()
     }
 }
 
-// Embedded SDK test doubles ----------------------------------------------
+// Device display and stored choices ---------------------------------------
 
-namespace {
-
-class FakeClient : public Client
+void TestKnightBus::deviceRoundTripPreservesWideIds()
 {
-public:
-    int opens = 0;
-    Purpose purpose = Purpose::Inventory;
-    bool opened = false;
-    int inspectionError = KB_OK;
-    QJsonValue storage = false;
-    QStringList calls;
-    QJsonArray prepared;
-    QJsonObject peer;
-    int prepareError = KB_OK;
-    bool failExport = false;
-    std::function<void()> onExport;
-
-    void open(const QString&, const QString&, Purpose use = Purpose::Inventory) override
-    {
-        purpose = use;
-        ++opens;
-        opened = true;
-    }
-
-    void close() override
-    {
-        if (opened) {
-            calls << "close";
-            opened = false;
-        }
-    }
-
-    QJsonObject prepare(const QJsonArray& selected, const Cancelled&) override
-    {
-        calls << "prepare";
-        prepared = selected;
-        if (prepareError) {
-            throw Error {prepareError, "prepare failed"};
-        }
-        return identity();
-    }
-
-    bool canForward(const QString&) override
-    {
-        Q_ASSERT(opened);
-        calls << "physical-inspect";
-        if (inspectionError != KB_OK || !storage.isBool()) {
-            throw Error {inspectionError ? inspectionError : KB_INVALID, "inspection failed"};
-        }
-        return !storage.toBool();
-    }
-
-    void start(const QJsonObject& importer, const Cancelled&,
-        const knightbus::sdk::session::failure&) override
-    {
-        calls << "begin_export";
-        peer = importer;
-        if (failExport) {
-            throw Error {KB_DENIED, "export failed"};
-        }
-        if (onExport) {
-            onExport();
-        }
-    }
-};
-
-struct Export
-{
-    FakeClient client;
-    Session session {client};
-    Options options {true, "/sdk/library", "/state"};
-    QJsonArray devices {Joystick};
-    bool cancelled = false;
-    QJsonObject sentIdentity;
-    QJsonObject importer {{"certificate", "peer"}, {"fingerprint", "peer fingerprint"}};
-    Exchange exchange = [this](const QJsonObject& value) {
-        sentIdentity = value;
-        return importer;
-    };
-
-    void start()
-    {
-        session.begin(options, devices, exchange, [this] { return cancelled; });
-    }
-};
-
-struct Discovery
-{
-    FakeClient client;
-    Inventory inventory;
-
-    Discovery() { client.open({}, {}); }
-
-    bool selectable(const QJsonObject& device = Joystick)
-    {
-        const auto devices = inventory.inspect(client, {device});
-        return devices.first().toObject()["selectable"].toBool();
-    }
-};
-
-} // namespace
-
-// Device discovery and consent --------------------------------------------
-
-void TestKnightBus::inspectionCacheFollowsDeviceLifetime()
-{
-    Discovery usb;
-    QVERIFY(usb.selectable());
-    QVERIFY(usb.selectable());
-    QCOMPARE(usb.client.calls, QStringList {"physical-inspect"});
-
-    auto replugged = Joystick;
-    replugged["registry"] = "replacement";
-    QVERIFY(usb.selectable(replugged));
-    QCOMPARE(usb.client.calls.size(), 2);
-
-    usb.inventory.inspect(usb.client, {});
-    QVERIFY(usb.selectable(replugged));
-    QCOMPARE(usb.client.calls.size(), 3);
+    const knightbus::sdk::device device {{9007199254740993ULL, 123, 456}, UINT64_MAX, "Test joystick", true};
+    const auto view = QJsonObject::fromVariantMap(displayDevice(device));
+    QCOMPARE(view, Joystick);
+    const auto saved = selectedModels({view});
+    QCOMPARE(saved.size(), size_t(1));
+    QCOMPARE(saved.front().id, device.model.id);
+    QCOMPARE(saved.front().vendor, device.model.vendor);
+    QCOMPARE(saved.front().product, device.model.product);
+    auto replacement = device;
+    replacement.registry = 1;
+    replacement.selectable = false;
+    QVERIFY(!displayDevice(replacement)["selectable"].toBool());
+    QVERIFY(sameSelectedDevice(view, QJsonObject::fromVariantMap(displayDevice(replacement))));
 }
 
-void TestKnightBus::storageIsNeverSelectable()
+void TestKnightBus::malformedSelections_data()
 {
-    Discovery usb;
-    usb.client.storage = true;
-    QVERIFY(!usb.selectable());
-    QCOMPARE(usb.client.calls, QStringList {"physical-inspect"});
+    QTest::addColumn<QString>("field");
+    QTest::addColumn<QJsonValue>("value");
+    QTest::newRow("numeric ID loses precision") << QString("id") << QJsonValue(123);
+    QTest::newRow("ID overflow") << QString("id") << QJsonValue("18446744073709551616");
+    QTest::newRow("noncanonical ID") << QString("id") << QJsonValue("01");
+    QTest::newRow("negative vendor") << QString("vendor") << QJsonValue(-1);
+    QTest::newRow("missing vendor") << QString("vendor") << QJsonValue();
+    QTest::newRow("oversized product") << QString("product") << QJsonValue(65536);
+    QTest::newRow("fractional product") << QString("product") << QJsonValue(1.5);
 }
 
-void TestKnightBus::inspectionRetriesDeviceErrors_data()
+void TestKnightBus::malformedSelections()
 {
-    QTest::addColumn<int>("code");
-    QTest::newRow("denied") << int(KB_DENIED);
-    QTest::newRow("busy") << int(KB_STATE);
-    QTest::newRow("unsupported") << int(KB_UNSUPPORTED);
-    QTest::newRow("disconnected") << int(KB_NOT_FOUND);
-}
-
-void TestKnightBus::inspectionRetriesDeviceErrors()
-{
-    QFETCH(int, code);
-    Discovery usb;
-    usb.client.inspectionError = code;
-    QVERIFY(!usb.selectable());
-    usb.client.inspectionError = KB_OK;
-    QVERIFY(usb.selectable());
-    QCOMPARE(usb.client.calls.count("physical-inspect"), 2);
-}
-
-void TestKnightBus::inspectionRejectsMalformedReply()
-{
-    Discovery usb;
-    usb.client.storage = "false";
-    QVERIFY_THROWS_EXCEPTION(Error, usb.selectable());
-}
-
-void TestKnightBus::inventoryPropagatesSdkFailure()
-{
-    Discovery usb;
-    usb.client.inspectionError = KB_UNAVAILABLE;
-    QVERIFY_THROWS_EXCEPTION(Error, usb.selectable());
+    QFETCH(QString, field);
+    QFETCH(QJsonValue, value);
+    auto device = Joystick;
+    device[field] = value;
+    QVERIFY_THROWS_EXCEPTION(Error, selectedModels({Joystick, device}));
 }
 
 void TestKnightBus::rememberedSelectionMatchesPortAndModel()
@@ -363,127 +227,38 @@ void TestKnightBus::unsupportedPeerSkipsLocalSetup()
     manager.setEnabled(false);
 }
 
-// Export setup, cancellation and cleanup ----------------------------------
-
-void TestKnightBus::disabledDoesNotOpenHost()
+void TestKnightBus::inactiveStreamSkipsSetup_data()
 {
-    Export usb;
-    usb.options.enabled = false;
-    usb.start();
-    QCOMPARE(usb.client.opens, 0);
-    QVERIFY(usb.client.calls.isEmpty());
-    QVERIFY(!usb.session.active());
+    QTest::addColumn<bool>("enabled");
+    QTest::newRow("forwarding disabled") << false;
+    QTest::newRow("no devices") << true;
 }
 
-void TestKnightBus::emptySelectionDoesNotOpenHost()
+void TestKnightBus::inactiveStreamSkipsSetup()
 {
-    Export usb;
-    usb.devices = {};
-    usb.start();
-    QCOMPARE(usb.client.opens, 0);
+    QFETCH(bool, enabled);
+    QSettings().remove("usb/devices");
+    KnightBusManager manager;
+    manager.setEnabled(enabled);
+    QSignalSpy busy(&manager, &KnightBusManager::busyChanged);
+    KnightBusHost host;
+    host.protocolVersion = KnightBusCapability::ProtocolVersion;
+    QSignalSpy completed(&manager, &KnightBusManager::lastStreamErrorChanged);
+    manager.streamStarted(host);
+    QTRY_VERIFY(!completed.isEmpty());
+    manager.streamStopped();
+    QVERIFY(manager.lastStreamError().isEmpty());
+    QVERIFY(busy.isEmpty());
+    manager.setEnabled(false);
 }
 
-void TestKnightBus::tooManyDevicesRejectedBeforeSetup()
+void TestKnightBus::oversizedSelectionSkipsSetup()
 {
-    Export usb;
-    while (usb.devices.size() <= MaxDevices) {
-        usb.devices.append(Joystick);
+    QJsonArray devices;
+    while (devices.size() <= MaxDevices) {
+        devices.append(Joystick);
     }
-    QVERIFY_THROWS_EXCEPTION(Error, usb.start());
-    QCOMPARE(usb.client.opens, 0);
-}
-
-void TestKnightBus::localPrerequisites_data()
-{
-    QTest::addColumn<int>("code");
-    QTest::newRow("no lease support") << int(KB_VERSION);
-    QTest::newRow("missing device") << int(KB_NOT_FOUND);
-    QTest::newRow("no exporter") << int(KB_UNSUPPORTED);
-    QTest::newRow("already importing") << int(KB_STATE);
-}
-
-void TestKnightBus::localPrerequisites()
-{
-    QFETCH(int, code);
-    Export usb;
-    usb.client.prepareError = code;
-    QVERIFY_THROWS_EXCEPTION(Error, usb.start());
-    QVERIFY(usb.sentIdentity.isEmpty());
-    QVERIFY(!usb.client.opened);
-    QCOMPARE(usb.client.calls, (QStringList {"prepare", "close"}));
-}
-
-void TestKnightBus::denialSkipsRemoteSetup()
-{
-    Export usb;
-    usb.client.prepareError = KB_DENIED;
-    QVERIFY_THROWS_EXCEPTION(Error, usb.start());
-    QVERIFY(usb.sentIdentity.isEmpty());
-    QVERIFY(!usb.client.opened);
-    QVERIFY(!usb.session.active());
-}
-
-void TestKnightBus::exchangeSendsOnlyPublicIdentity()
-{
-    Export usb;
-    usb.start();
-    QCOMPARE(usb.client.purpose, Purpose::Export);
-    QCOMPARE(usb.sentIdentity, identity());
-    usb.session.stop();
-}
-
-void TestKnightBus::exportUsesSelectedDevicesAndAuthenticatedPeer()
-{
-    Export usb;
-    usb.start();
-    QVERIFY(usb.session.active());
-    QCOMPARE(usb.client.peer, usb.importer);
-    QCOMPARE(usb.client.prepared, usb.devices);
-    usb.session.stop();
-}
-
-void TestKnightBus::stopClosesOnlyOnce()
-{
-    Export usb;
-    usb.start();
-    usb.session.stop();
-    usb.session.stop();
-    const QStringList expected {"prepare", "begin_export", "close"};
-    QCOMPARE(usb.client.calls, expected);
-    QVERIFY(!usb.session.active());
-    QVERIFY(!usb.client.opened);
-}
-
-void TestKnightBus::cancelAfterExchange()
-{
-    Export usb;
-    usb.exchange = [&](const QJsonObject&) {
-        usb.cancelled = true;
-        return usb.importer;
-    };
-    QVERIFY_THROWS_EXCEPTION(Error, usb.start());
-    QVERIFY(!usb.client.calls.contains("begin_export"));
-    QVERIFY(!usb.client.opened);
-}
-
-void TestKnightBus::cancelDuringExport()
-{
-    Export usb;
-    usb.client.onExport = [&] { usb.cancelled = true; };
-    QVERIFY_THROWS_EXCEPTION(Error, usb.start());
-    QCOMPARE(usb.client.calls.count("begin_export"), 1);
-    QVERIFY(!usb.client.opened);
-    QVERIFY(!usb.session.active());
-}
-
-void TestKnightBus::failedExportClosesConnection()
-{
-    Export usb;
-    usb.client.failExport = true;
-    QVERIFY_THROWS_EXCEPTION(Error, usb.start());
-    QVERIFY(!usb.client.opened);
-    QVERIFY(!usb.session.active());
-    QCOMPARE(usb.client.calls.last(), QString("close"));
+    QVERIFY_THROWS_EXCEPTION(Error, selectedModels(devices));
 }
 
 // SDK loading and embedded host --------------------------------------------
@@ -509,9 +284,10 @@ void TestKnightBus::locatesRuntimeAndPrivateState()
 
 void TestKnightBus::missingSdkFailsWithoutAProcessCrash()
 {
-    Client client;
-    QVERIFY_THROWS_EXCEPTION(Error, client.open("/missing/libknightbus.dylib", QDir::tempPath() + "/missing-state"));
-    client.close();
+    knightbus::sdk::session session;
+    const Options missing {true, "/missing/libknightbus.dylib", QDir::tempPath()};
+    QVERIFY_THROWS_EXCEPTION(Error, openSession(session, missing, KB_INVENTORY));
+    QVERIFY(!session.discovering());
 }
 
 void TestKnightBus::embeddedHostUsesTheRealSdk()
@@ -523,20 +299,22 @@ void TestKnightBus::embeddedHostUsesTheRealSdk()
     QTemporaryDir directory;
     QVERIFY(directory.isValid());
     const auto state = directory.filePath("USB state");
-    Client client;
-    client.open(library, state);
+    knightbus::sdk::session session;
+    const Options options {true, library, state};
+    openSession(session, options, KB_INVENTORY);
     QVERIFY(QDir(state).exists("KnightBus"));
-    QVERIFY(client.validIdentity(identity()));
-    QVERIFY(!client.validIdentity({}));
-    client.physicalDevices();
-    client.close();
-    client.open(library, state);
-    client.physicalDevices();
-    client.close();
-    // Invalid saved selectors must fail before any capture or service access.
-    auto invalid = Joystick;
-    invalid["vendor"] = 65536;
-    QVERIFY_THROWS_EXCEPTION(Error, client.prepare({invalid}, {}));
+    QVERIFY(session.discovering());
+    QVERIFY(session.valid_identity(QJsonDocument(identity()).toJson(QJsonDocument::Compact).toStdString()));
+    QVERIFY(!session.valid_identity({}));
+    for (const auto& item : session.inventory()) {
+        const auto row = QJsonObject::fromVariantMap(displayDevice(item));
+        QCOMPARE(selectedModels({row}).front().id, item.model.id);
+    }
+    session.inventory();
+    QCOMPARE(session.close(), quint16(KB_OK));
+    QVERIFY(!session.discovering());
+    openSession(session, options, KB_INVENTORY);
+    QCOMPARE(session.close(), quint16(KB_OK));
 }
 
 // Paired HTTPS exchange ---------------------------------------------------

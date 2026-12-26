@@ -61,7 +61,7 @@ Use a fresh build directory when changing SDKs or disabling USB support.
   detection and bundle the runtime and notices. Use a build with
   `kb_application_open`. The first release candidate predates this API.
   The dependency packages and Linux AppImage build use the same
-  [pinned SDK source](https://github.com/marcosmmb/knightbus/tree/b21960ab06dd43dab94281fc1746cfcfdcd029ce).
+  [pinned SDK source](https://github.com/marcosmmb/knightbus/tree/073e881ea09a1aeea581e4a80e40f93f7785f20b).
 
 KnightBus discovers devices in process and chooses the capture host before export.
 Enable forwarding in USB Settings and choose the devices to share. The host
