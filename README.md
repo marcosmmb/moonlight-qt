@@ -59,11 +59,11 @@ Use a fresh build directory when changing SDKs or disabling USB support.
   Moonlight loads the library from that installation on demand.
 - **Private builds** can set `KNIGHTBUS_SDK_DIR` to an SDK directory to override
   detection and bundle the runtime and notices. Use a build with
-  `kb_embedded_host_open`. The first release candidate predates this API.
+  `kb_application_open`. The first release candidate predates this API.
   The dependency packages and Linux AppImage build use the same
-  [pinned SDK source](https://github.com/marcosmmb/knightbus/tree/2436e7b378ed44127c6750aeec3c1c4a7fc5774d).
+  [pinned SDK source](https://github.com/marcosmmb/knightbus/tree/b21960ab06dd43dab94281fc1746cfcfdcd029ce).
 
-Moonlight runs the KnightBus SDK in-process for device discovery and export.
+KnightBus discovers devices in process and chooses the capture host before export.
 Enable forwarding in USB Settings and choose the devices to share. The host
 must support USB import and be able to reach this client on TCP ports 3337 and
 3338. Release those ports first if another exporter is running.
@@ -74,7 +74,8 @@ when signing a DMG with `SIGNING_IDENTITY`. macOS may request permission for
 each selected device as the stream starts. Ad-hoc builds cannot carry this
 entitlement. They use the existing [KnightBus service](https://github.com/marcosmmb/knightbus/blob/main/docs/releases.md)
 for capture only. A denied permission request never falls back to the service.
-Windows export requires UsbDk. Linux requires access to the kernel USB/IP host
+Windows export requires UsbDk. Standard users also need the KnightBus service.
+Linux requires access to the kernel USB/IP host
 interface. Use a non-storage device and keep a local input device available.
 
 To run the USB tests, build `app/usb/tests/knightbus.pro` with qmake in a

@@ -181,7 +181,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: marcosmmb/knightbus
-          ref: 2436e7b378ed44127c6750aeec3c1c4a7fc5774d
+          ref: b21960ab06dd43dab94281fc1746cfcfdcd029ce
           path: deps/knightbus
           persist-credentials: false
 

@@ -16,7 +16,6 @@ namespace KnightBus {
 constexpr quint16 UsbPort = 3337;
 constexpr quint16 ControlPort = 3338;
 constexpr int MaxDevices = KB_MAX_ACTIVITY_DEVICES;
-constexpr int RenewIntervalMs = 3000;
 constexpr int ExchangeTimeoutMs = 3000;
 constexpr int MaxResponseBytes = 64 * 1024;
 
@@ -28,7 +27,7 @@ struct Options
 {
     bool enabled;
     QString library;
-    QString stateDirectory;
+    QString profile;
 };
 
 struct Error
@@ -48,22 +47,17 @@ class Client
 {
 public:
     virtual ~Client() = default;
-    virtual void open(const QString& library, const QString& stateDirectory, Purpose purpose = Purpose::Inventory);
+    virtual void open(const QString& library, const QString& profile, Purpose purpose = Purpose::Inventory);
     virtual void close();
-    virtual void authorize(const QJsonArray& selected, const Cancelled& cancelled);
-    virtual QJsonObject call(const QStringList& args);
-    virtual QJsonObject activity(const QJsonObject& request, const Cancelled& cancelled = {});
-
+    virtual QJsonObject prepare(const QJsonArray& selected, const Cancelled& cancelled);
+    virtual void start(const QJsonObject& importer, const Cancelled& cancelled,
+        const knightbus::sdk::session::failure& failed);
+    virtual bool canForward(const QString& registry);
     bool validIdentity(const QJsonObject& identity);
-    QJsonObject hostStatus();
     QJsonArray physicalDevices();
-    bool canForward(const QString& registry);
 
 private:
-    knightbus::sdk::client m_client;
-#ifdef Q_OS_MACOS
-    bool m_serviceCapture = false;
-#endif
+    knightbus::sdk::session m_client;
 };
 
 class Inventory
@@ -92,8 +86,7 @@ public:
     {
     }
     void begin(const Options& options, const QJsonArray& selected, const Exchange& exchange,
-        const Cancelled& cancelled);
-    void renew(const Cancelled& cancelled = {});
+        const Cancelled& cancelled, const knightbus::sdk::session::failure& failed = {});
     void stop();
     bool active() const { return m_active; }
 

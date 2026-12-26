@@ -53,7 +53,7 @@ private slots:
     void denialSkipsRemoteSetup();
     void exchangeSendsOnlyPublicIdentity();
     void exportUsesSelectedDevicesAndAuthenticatedPeer();
-    void renewAndStopAreIdempotentAfterStop();
+    void stopClosesOnlyOnce();
     void cancelAfterExchange();
     void cancelDuringExport();
     void failedExportClosesConnection();
@@ -180,19 +180,11 @@ public:
     int inspectionError = KB_OK;
     QJsonValue storage = false;
     QStringList calls;
-    QJsonObject lastActivity;
-    QJsonObject status = identity();
-    bool denyAccess = false;
+    QJsonArray prepared;
+    QJsonObject peer;
+    int prepareError = KB_OK;
     bool failExport = false;
     std::function<void()> onExport;
-
-    FakeClient()
-    {
-        status["exporter"] = true;
-        status["capture_ready"] = true;
-        status["grant_leases"] = true;
-        status["role"] = "idle";
-    }
 
     void open(const QString&, const QString&, Purpose use = Purpose::Inventory) override
     {
@@ -201,49 +193,45 @@ public:
         opened = true;
     }
 
-    void close() override { opened = false; }
-
-    void authorize(const QJsonArray&, const Cancelled&) override
+    void close() override
     {
-        if (denyAccess) {
-            throw Error {KB_DENIED, "access denied"};
+        if (opened) {
+            calls << "close";
+            opened = false;
         }
     }
 
-    QJsonObject call(const QStringList& args) override
+    QJsonObject prepare(const QJsonArray& selected, const Cancelled&) override
+    {
+        calls << "prepare";
+        prepared = selected;
+        if (prepareError) {
+            throw Error {prepareError, "prepare failed"};
+        }
+        return identity();
+    }
+
+    bool canForward(const QString&) override
     {
         Q_ASSERT(opened);
-        const auto command = args.first();
-        calls << command;
-        if (command == "host-status") {
-            return {{"host", QJsonObject {{"value", status}}}};
+        calls << "physical-inspect";
+        if (inspectionError != KB_OK || !storage.isBool()) {
+            throw Error {inspectionError ? inspectionError : KB_INVALID, "inspection failed"};
         }
-        if (command == "physical-inspect") {
-            if (inspectionError != KB_OK) {
-                throw Error {inspectionError, "inspection failed"};
-            }
-            return {{"storage", storage}};
-        }
-        throw Error {KB_INVALID, "unexpected command"};
+        return !storage.toBool();
     }
 
-    QJsonObject activity(const QJsonObject& request, const Cancelled& cancelled) override
+    void start(const QJsonObject& importer, const Cancelled&,
+        const knightbus::sdk::session::failure&) override
     {
-        const auto operation = request["operation"].toString();
-        calls << operation;
-        lastActivity = request;
-        if (operation == "begin_export") {
-            if (failExport) {
-                throw Error {KB_DENIED, "export failed"};
-            }
-            if (onExport) {
-                onExport();
-            }
+        calls << "begin_export";
+        peer = importer;
+        if (failExport) {
+            throw Error {KB_DENIED, "export failed"};
         }
-        if (cancelled && cancelled()) {
-            throw Error {KB_CANCELLED, "cancelled"};
+        if (onExport) {
+            onExport();
         }
-        return {{"active", operation != "stop"}};
     }
 };
 
@@ -407,30 +395,28 @@ void TestKnightBus::tooManyDevicesRejectedBeforeSetup()
 
 void TestKnightBus::localPrerequisites_data()
 {
-    QTest::addColumn<QString>("field");
-    QTest::addColumn<QJsonValue>("value");
-    QTest::newRow("no lease support") << QString("grant_leases") << QJsonValue(false);
-    QTest::newRow("capture denied") << QString("capture_ready") << QJsonValue(false);
-    QTest::newRow("no exporter") << QString("exporter") << QJsonValue(false);
-    QTest::newRow("already importing") << QString("role") << QJsonValue("importer");
+    QTest::addColumn<int>("code");
+    QTest::newRow("no lease support") << int(KB_VERSION);
+    QTest::newRow("missing device") << int(KB_NOT_FOUND);
+    QTest::newRow("no exporter") << int(KB_UNSUPPORTED);
+    QTest::newRow("already importing") << int(KB_STATE);
 }
 
 void TestKnightBus::localPrerequisites()
 {
-    QFETCH(QString, field);
-    QFETCH(QJsonValue, value);
+    QFETCH(int, code);
     Export usb;
-    usb.client.status[field] = value;
+    usb.client.prepareError = code;
     QVERIFY_THROWS_EXCEPTION(Error, usb.start());
     QVERIFY(usb.sentIdentity.isEmpty());
     QVERIFY(!usb.client.opened);
-    QCOMPARE(usb.client.calls, QStringList {"host-status"});
+    QCOMPARE(usb.client.calls, (QStringList {"prepare", "close"}));
 }
 
 void TestKnightBus::denialSkipsRemoteSetup()
 {
     Export usb;
-    usb.client.denyAccess = true;
+    usb.client.prepareError = KB_DENIED;
     QVERIFY_THROWS_EXCEPTION(Error, usb.start());
     QVERIFY(usb.sentIdentity.isEmpty());
     QVERIFY(!usb.client.opened);
@@ -451,25 +437,18 @@ void TestKnightBus::exportUsesSelectedDevicesAndAuthenticatedPeer()
     Export usb;
     usb.start();
     QVERIFY(usb.session.active());
-    const auto request = usb.client.lastActivity;
-    QCOMPARE(request["operation"].toString(), QString("begin_export"));
-    QCOMPARE(request["peer"].toObject(), usb.importer);
-    const QJsonObject selector {{"id", Joystick["id"]}, {"vendor", 123}, {"product", 456}};
-    QCOMPARE(request["devices"].toArray(), QJsonArray {selector});
-    QCOMPARE(request["usb"].toString(), QString("0.0.0.0:3337"));
-    QCOMPARE(request["control"].toString(), QString("0.0.0.0:3338"));
+    QCOMPARE(usb.client.peer, usb.importer);
+    QCOMPARE(usb.client.prepared, usb.devices);
     usb.session.stop();
 }
 
-void TestKnightBus::renewAndStopAreIdempotentAfterStop()
+void TestKnightBus::stopClosesOnlyOnce()
 {
     Export usb;
     usb.start();
-    usb.session.renew();
     usb.session.stop();
-    usb.session.renew();
     usb.session.stop();
-    const QStringList expected {"host-status", "begin_export", "poll", "stop"};
+    const QStringList expected {"prepare", "begin_export", "close"};
     QCOMPARE(usb.client.calls, expected);
     QVERIFY(!usb.session.active());
     QVERIFY(!usb.client.opened);
@@ -504,7 +483,7 @@ void TestKnightBus::failedExportClosesConnection()
     QVERIFY_THROWS_EXCEPTION(Error, usb.start());
     QVERIFY(!usb.client.opened);
     QVERIFY(!usb.session.active());
-    QVERIFY(!usb.client.calls.contains("lease-grant"));
+    QCOMPARE(usb.client.calls.last(), QString("close"));
 }
 
 // SDK loading and embedded host --------------------------------------------
@@ -512,8 +491,8 @@ void TestKnightBus::failedExportClosesConnection()
 void TestKnightBus::locatesRuntimeAndPrivateState()
 {
     const auto settings = localOptions();
-    QVERIFY(QDir::isAbsolutePath(settings.stateDirectory));
-    QCOMPARE(QFileInfo(settings.stateDirectory).fileName(), QString("KnightBus"));
+    QVERIFY(QDir::isAbsolutePath(settings.profile));
+    QCOMPARE(settings.profile, QFileInfo(QSettings().fileName()).absolutePath());
 #ifdef Q_OS_MACOS
     QCOMPARE(settings.library, QDir::cleanPath(QCoreApplication::applicationDirPath() + "/../Frameworks/libknightbus.dylib"));
 #elif defined(Q_OS_WIN)
@@ -546,48 +525,18 @@ void TestKnightBus::embeddedHostUsesTheRealSdk()
     const auto state = directory.filePath("USB state");
     Client client;
     client.open(library, state);
-    const auto fingerprint = client.hostStatus()["fingerprint"].toString();
-    QVERIFY(!fingerprint.isEmpty());
+    QVERIFY(QDir(state).exists("KnightBus"));
+    QVERIFY(client.validIdentity(identity()));
+    QVERIFY(!client.validIdentity({}));
+    client.physicalDevices();
     client.close();
     client.open(library, state);
-    QCOMPARE(client.hostStatus()["fingerprint"].toString(), fingerprint);
-    const auto info = client.call({"info"});
-    QCOMPARE(info["version"].toInt(), int(KB_CONTROL_VERSION));
-    QVERIFY(info["epoch"].isString());
-    const auto status = client.hostStatus();
-    QVERIFY(status["grant_leases"].toBool());
-    const QJsonObject localIdentity {
-        {"certificate", status["certificate"]}, {"fingerprint", status["fingerprint"]}};
-    QVERIFY(client.validIdentity(localIdentity));
-    QVERIFY(!client.validIdentity(status));
-    QCOMPARE(status["role"].toString(), QString("idle"));
-    // An eight-device request must reach device checks, not fail its lease budget.
-    // Use missing devices so this never captures hardware.
-    QJsonArray devices;
-    QSet<QString> ids;
-    if (status["exporter"].toBool()) {
-        const auto physical = client.physicalDevices();
-        for (const auto& value : physical) {
-            ids.insert(value.toObject()["id"].toString());
-        }
-    }
-    for (quint64 id = 1; devices.size() < MaxDevices; ++id) {
-        if (!ids.contains(QString::number(id))) {
-            devices.append(QJsonObject {{"id", QString::number(id)}, {"vendor", 0}, {"product", 0}});
-        }
-    }
-    try {
-        client.activity({{"operation", "begin_export"}, {"peer", identity()}, {"devices", devices},
-            {"usb", "127.0.0.1:3337"}, {"control", "127.0.0.1:3338"}});
-        QFAIL("Missing devices must not start forwarding");
-    }
-    catch (const Error& error) {
-        QVERIFY2(error.code == KB_NOT_FOUND || error.code == KB_DENIED || error.code == KB_UNSUPPORTED,
-            qPrintable(error.message));
-    }
-    QVERIFY(client.call({"list"})["devices"].toArray().isEmpty());
-    QVERIFY(client.call({"sessions"})["sessions"].toArray().isEmpty());
+    client.physicalDevices();
     client.close();
+    // Invalid saved selectors must fail before any capture or service access.
+    auto invalid = Joystick;
+    invalid["vendor"] = 65536;
+    QVERIFY_THROWS_EXCEPTION(Error, client.prepare({invalid}, {}));
 }
 
 // Paired HTTPS exchange ---------------------------------------------------

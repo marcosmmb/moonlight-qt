@@ -17,10 +17,7 @@
 #include <exception>
 #include <memory>
 
-#ifdef Q_OS_MACOS
-#include <IOKit/IOKitLib.h>
-#include <Security/SecTask.h>
-#endif
+#include <limits>
 
 namespace KnightBus {
 
@@ -29,10 +26,6 @@ namespace KnightBus {
 namespace {
 
 constexpr int CacheTtlMs = 30000;
-constexpr int RequestTimeoutMs = 3000;
-// Leave time to renew all eight grants within their 15-second leases.
-constexpr int ActivityTimeoutMs = 1000;
-
 QString tr(const char* text)
 {
     return QCoreApplication::translate("KnightBus", text);
@@ -119,65 +112,47 @@ Options localOptions()
 #else
     const auto library = QCoreApplication::applicationDirPath() + "/libknightbus.so";
 #endif
-    return {enabled, library, base.isEmpty() ? QString() : QDir(base).filePath("KnightBus")};
+    return {enabled, library, base};
 }
 
-#ifdef Q_OS_MACOS
-static bool hasCaptureEntitlement()
+void Client::open(const QString& library, const QString& profile, Purpose purpose)
 {
-    const auto task = SecTaskCreateFromSelf(nullptr);
-    require(task != nullptr, KB_DENIED);
-    const auto value = SecTaskCopyValueForEntitlement(task, CFSTR("com.apple.vm.device-access"), nullptr);
-    CFRelease(task);
-    const bool allowed = value && CFEqual(value, kCFBooleanTrue);
-    if (value) {
-        CFRelease(value);
-    }
-    return allowed;
-}
-#endif
-
-void Client::open(const QString& library, const QString& stateDirectory, Purpose purpose)
-{
-#ifdef Q_OS_MACOS
-    // macOS rejects ad-hoc signatures carrying the restricted capture entitlement.
-    // Only unentitled builds use the system helper, never retry a denied capture.
-    m_serviceCapture = purpose == Purpose::Export && !hasCaptureEntitlement();
-    if (m_serviceCapture) {
-        try {
-            m_client.open(std::filesystem::u8path(library.toStdString()), "/var/run/knightbus/control");
-        }
-        catch (const knightbus::sdk::error& error) {
-            throw Error {error.code, tr("This Moonlight build needs the KnightBus service for USB capture.")};
-        }
-        return;
-    }
-#else
-    Q_UNUSED(purpose)
-#endif
-    // The SDK creates and protects the final directory itself.
-    require(QDir::isAbsolutePath(stateDirectory)
-        && QDir().mkpath(QFileInfo(stateDirectory).absolutePath()), KB_DENIED);
+    require(QDir::isAbsolutePath(profile), KB_DENIED);
     sdkCall([&] {
-        m_client.open_embedded(std::filesystem::u8path(library.toStdString()),
-            std::filesystem::u8path(stateDirectory.toStdString()));
+        m_client.open(std::filesystem::u8path(library.toStdString()),
+            purpose == Purpose::Export ? KB_EXPORT : KB_INVENTORY, std::filesystem::u8path(profile.toStdString()));
     });
 }
 
 void Client::close()
 {
-    m_client.close();
+    const auto code = m_client.close();
+    if (code != KB_OK) {
+        qWarning().noquote() << "KnightBus:" << errorText(code);
+    }
 }
 
-QJsonObject Client::call(const QStringList& args)
+QJsonObject Client::prepare(const QJsonArray& selected, const Cancelled& cancelled)
 {
-    const QJsonObject request {{"kind", "control"}, {"value", QJsonArray::fromStringList(args)}};
-    return sdkCall([&] { return decode(m_client.call(encode(request), RequestTimeoutMs)); });
+    std::vector<knightbus::sdk::selection> devices;
+    for (const auto& value : selected) {
+        const auto device = value.toObject();
+        bool valid = false;
+        const auto id = device["id"].toString().toULongLong(&valid);
+        const auto vendor = device["vendor"].toInt(-1);
+        const auto product = device["product"].toInt(-1);
+        constexpr auto maxId = std::numeric_limits<quint16>::max();
+        require(valid && QString::number(id) == device["id"].toString()
+                && vendor >= 0 && vendor <= maxId && product >= 0 && product <= maxId, KB_INVALID);
+        devices.push_back({id, quint16(vendor), quint16(product)});
+    }
+    return sdkCall([&] { return decode(m_client.prepare_export(devices, cancelled)); });
 }
 
-QJsonObject Client::activity(const QJsonObject& request, const Cancelled& cancelled)
+void Client::start(const QJsonObject& importer, const Cancelled& cancelled,
+    const knightbus::sdk::session::failure& failed)
 {
-    return sdkCall([&] { return decode(m_client.activity(encode(request), ActivityTimeoutMs, cancelled)); });
+    sdkCall([&] { m_client.start_export(encode(importer), UsbPort, ControlPort, cancelled, failed); });
 }
 
 bool Client::validIdentity(const QJsonObject& identity)
@@ -185,21 +160,20 @@ bool Client::validIdentity(const QJsonObject& identity)
     return sdkCall([&] { return m_client.valid_identity(encode(identity)); });
 }
 
-QJsonObject Client::hostStatus()
-{
-    return call({"host-status"})["host"].toObject()["value"].toObject();
-}
-
 QJsonArray Client::physicalDevices()
 {
-    return call({"physical"})["host"].toObject()["value"].toArray();
+    const auto bytes = sdkCall([&] { return m_client.devices(); });
+    const auto reply = QJsonDocument::fromJson(QByteArray::fromStdString(bytes));
+    require(reply.isArray(), KB_INVALID);
+    return reply.array();
 }
 
 bool Client::canForward(const QString& registry)
 {
-    const auto reply = call({"physical-inspect", registry});
-    require(reply["storage"].isBool(), KB_INVALID);
-    return !reply["storage"].toBool();
+    bool valid = false;
+    const auto id = registry.toULongLong(&valid);
+    require(valid, KB_INVALID);
+    return sdkCall([&] { return m_client.can_forward(id); });
 }
 
 // Device discovery and saved selections -----------------------------------
@@ -244,41 +218,6 @@ bool sameSelectedDevice(const QJsonObject& selected, const QJsonObject& physical
     return !selected["id"].toString().isEmpty() && selected["vendor"].isDouble()
         && selected["product"].isDouble() && selected["id"] == physical["id"]
         && selected["vendor"] == physical["vendor"] && selected["product"] == physical["product"];
-}
-
-void Client::authorize(const QJsonArray& selected, const Cancelled& cancelled)
-{
-#ifdef Q_OS_MACOS
-    if (m_serviceCapture) {
-        return;
-    }
-    // DeviceCapture needs explicit consent for the current IORegistry entry.
-    // Never prompt while listing devices or for a storage device.
-    const auto physical = physicalDevices();
-    for (const auto& selector : selected) {
-        require(!cancelled(), KB_CANCELLED);
-        QString registry;
-        for (const auto& entry : physical) {
-            const auto device = entry.toObject();
-            if (sameSelectedDevice(selector.toObject(), device)) {
-                registry = device["registry"].toString();
-                break;
-            }
-        }
-        bool valid = false;
-        const auto id = registry.toULongLong(&valid);
-        require(valid && id != 0, KB_NOT_FOUND);
-        require(canForward(registry), KB_UNSUPPORTED);
-        const auto service = IOServiceGetMatchingService(MACH_PORT_NULL, IORegistryEntryIDMatching(id));
-        require(service != IO_OBJECT_NULL, KB_NOT_FOUND);
-        const auto result = IOServiceAuthorize(service, kIOServiceInteractionAllowed);
-        IOObjectRelease(service);
-        require(result == kIOReturnSuccess, KB_DENIED);
-    }
-#else
-    Q_UNUSED(selected)
-    Q_UNUSED(cancelled)
-#endif
 }
 
 // Paired HTTPS identity exchange ------------------------------------------
@@ -432,35 +371,10 @@ QJsonObject exchangeIdentity(const KnightBusHost& host, const QJsonObject& ident
     return result;
 }
 
-// USB export and lease renewal --------------------------------------------
+// USB export --------------------------------------------------------------
 
-namespace {
-
-QJsonObject exporterIdentity(const QJsonObject& status)
-{
-    // Check local prerequisites before reserving the remote importer.
-    require(status["exporter"].toBool(), KB_UNSUPPORTED);
-    require(status["grant_leases"].toBool(), KB_VERSION);
-    require(status["capture_ready"].toBool(), KB_DENIED);
-    require(status["role"].toString() != "importer", KB_STATE);
-    return {{"certificate", status["certificate"]}, {"fingerprint", status["fingerprint"]}};
-}
-
-QJsonArray deviceSelectors(const QJsonArray& selected)
-{
-    QJsonArray devices;
-    for (const auto& value : selected) {
-        const auto device = value.toObject();
-        devices.append(
-            QJsonObject {{"id", device["id"]}, {"vendor", device["vendor"]}, {"product", device["product"]}});
-    }
-    return devices;
-}
-
-} // namespace
-
-void Session::begin(
-    const Options& options, const QJsonArray& selected, const Exchange& exchange, const Cancelled& cancelled)
+void Session::begin(const Options& options, const QJsonArray& selected, const Exchange& exchange,
+    const Cancelled& cancelled, const knightbus::sdk::session::failure& failed)
 {
     stop();
     if (!options.enabled || selected.isEmpty()) {
@@ -470,24 +384,15 @@ void Session::begin(
     require(!cancelled(), KB_CANCELLED);
     require(selected.size() <= MaxDevices, KB_INVALID, tr("Select up to %1 USB devices.").arg(MaxDevices));
 
-    m_client.open(options.library, options.stateDirectory, Purpose::Export);
+    m_client.open(options.library, options.profile, Purpose::Export);
     try {
-        const auto identity = exporterIdentity(m_client.hostStatus());
-        m_client.authorize(selected, cancelled);
+        const auto identity = m_client.prepare(selected, cancelled);
         require(!cancelled(), KB_CANCELLED);
         const auto importer = exchange(identity);
         require(!cancelled(), KB_CANCELLED);
-
-        const QJsonObject request {
-            {"operation", "begin_export"},
-            {"peer", importer},
-            {"devices", deviceSelectors(selected)},
-            {"usb", QString("0.0.0.0:%1").arg(UsbPort)},
-            {"control", QString("0.0.0.0:%1").arg(ControlPort)},
-        };
-        m_active = m_client.activity(request, cancelled)["active"].toBool();
-        require(m_active, KB_INVALID);
+        m_client.start(importer, cancelled, failed);
         require(!cancelled(), KB_CANCELLED);
+        m_active = true;
     }
     catch (...) {
         stop();
@@ -495,25 +400,9 @@ void Session::begin(
     }
 }
 
-void Session::renew(const Cancelled& cancelled)
-{
-    if (m_active) {
-        m_client.activity({{"operation", "poll"}}, cancelled);
-    }
-}
-
 void Session::stop()
 {
-    if (m_active) {
-        try {
-            m_client.activity({{"operation", "stop"}});
-        }
-        catch (const Error&) {
-            // Closing the handle below also attempts to release outstanding leases.
-        }
-    }
     m_active = false;
-    // The shared SDK also rolls back failed setup and attempts release on close.
     m_client.close();
 }
 
@@ -540,7 +429,7 @@ void saveDevices(const QVariantList& devices)
 
 } // namespace
 
-// Serialize all SDK work on one thread. The generation changes immediately on
+// Serialize SDK session calls on one thread. The generation changes immediately on
 // stop, so a queued stop can also interrupt an in-flight exchange or activity.
 class KnightBusWorker : public QObject
 {
@@ -551,10 +440,6 @@ public:
         : m_generation(generation)
         , m_session(m_client)
     {
-        m_renewal = new QTimer(this);
-        m_renewal->setTimerType(Qt::PreciseTimer);
-        m_renewal->setInterval(RenewIntervalMs);
-        connect(m_renewal, &QTimer::timeout, this, &KnightBusWorker::renew);
     }
 
 signals:
@@ -567,13 +452,12 @@ signals:
 public:
     void stop()
     {
-        m_renewal->stop();
         m_session.stop();
     }
 
     void start(const KnightBusHost& host, quint64 revision)
     {
-        const auto cancelled = [&] { return m_generation.load() != revision; };
+        const auto cancelled = [this, revision] { return m_generation.load() != revision; };
         if (cancelled()) {
             return;
         }
@@ -600,9 +484,13 @@ public:
 
         emit busyChanged(true);
         try {
-            m_session.begin(options, selected, exchange, cancelled);
-            m_activeGeneration = revision;
-            m_renewal->start();
+            m_session.begin(options, selected, exchange, cancelled, [this, revision](quint16 code) {
+                QMetaObject::invokeMethod(this, [this, revision, code] {
+                    if (m_generation.load() == revision) {
+                        failStream({code, errorText(code)});
+                    }
+                }, Qt::QueuedConnection);
+            });
         }
         catch (const Error& error) {
             failStream(error);
@@ -619,9 +507,6 @@ public:
 
         try {
             openHost();
-            if (!m_client.hostStatus()["exporter"].toBool()) {
-                throw Error {KB_UNSUPPORTED, tr("USB device discovery is unavailable on this platform.")};
-            }
             const auto devices = m_inventory.inspect(m_client, m_client.physicalDevices());
             emit errorChanged({});
             emit snapshotChanged({
@@ -679,22 +564,7 @@ private:
     void openHost()
     {
         const auto options = localOptions();
-        m_client.open(options.library, options.stateDirectory);
-    }
-
-    void renew()
-    {
-        const auto cancelled = [this] { return m_generation.load() != m_activeGeneration; };
-        if (cancelled()) {
-            stop();
-            return;
-        }
-        try {
-            m_session.renew(cancelled);
-        }
-        catch (const Error& error) {
-            failStream(error);
-        }
+        m_client.open(options.library, options.profile);
     }
 
     void failStream(const Error& error)
@@ -706,8 +576,6 @@ private:
     }
 
     const std::atomic<quint64>& m_generation;
-    quint64 m_activeGeneration = 0;
-    QTimer* m_renewal;
     Inventory m_inventory;
     Client m_client;
     Session m_session;
