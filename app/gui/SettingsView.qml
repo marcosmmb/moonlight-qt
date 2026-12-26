@@ -1301,6 +1301,10 @@ Flickable {
                 }
             }
         }
+
+        UsbSettings {
+            width: parent.width - parent.leftPadding - parent.rightPadding
+        }
     }
 
     Column {

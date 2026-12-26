@@ -20,7 +20,7 @@ You can follow development on our [Discord server](https://moonlight-stream.org/
  - Gamepad support with force feedback and motion controls for up to 16 players
  - Support for both pointer capture (for games) and direct mouse control (for remote desktop)
  - Support for passing system-wide keyboard shortcuts like Alt+Tab to the host
- 
+
 ## Downloads
 - [Windows, macOS, and Steam Link](https://github.com/moonlight-stream/moonlight-qt/releases)
 - [Snap (for Ubuntu-based Linux distros)](https://snapcraft.io/moonlight)
@@ -41,6 +41,50 @@ You can follow development on our [Discord server](https://moonlight-stream.org/
 Hosting for Moonlight's Debian and L4T package repositories is graciously provided for free by [Cloudsmith](https://cloudsmith.com).
 
 ## Building
+
+### Optional USB passthrough
+
+Moonlight enables USB passthrough when qmake finds the KnightBus SDK.
+Configuration works offline. Use `CONFIG+=disable-knightbus` to skip detection.
+Use a fresh build directory when changing SDKs or disabling USB support.
+
+- **macOS and Windows x64** use `libs/mac/knightbus` and `libs/windows/knightbus`
+  from the dependency archives. The upstream v27 archives predate KnightBus.
+  Until a new archive is available, run the regular dependency setup, then stage
+  the SDK with [moonlight-qt-deps](https://github.com/marcosmmb/moonlight-qt-deps)
+  and set `KNIGHTBUS_SDK_DIR` to the absolute path of its `output/knightbus`
+  directory. Universal Mac builds need both library architectures.
+- **Desktop Linux** uses `pkg-config`. For an SDK installed outside the default
+  search path, add its `lib/pkgconfig` directory to `PKG_CONFIG_PATH`.
+  Moonlight loads the library from that installation on demand.
+- **Private builds** can set `KNIGHTBUS_SDK_DIR` to an SDK directory to override
+  detection and bundle the runtime and notices. Use the [KnightBus v0.2.0-rc.2 SDK](https://github.com/marcosmmb/knightbus/releases/tag/v0.2.0-rc.2)
+  or a compatible later release. On Linux, set this variable when using
+  the rc.2 archive directly because it lacks pkg-config metadata.
+
+Windows and macOS dependency builds download the published rc.2 SDKs.
+The Linux AppImage builds the same release from its pinned source commit
+on Ubuntu 22.04 because the published library requires glibc 2.38 or later.
+
+KnightBus discovers devices in process and chooses the capture host before export.
+Enable forwarding in USB Settings and choose the devices to share. The host
+must support USB import and be able to reach this client on TCP ports 3337 and
+3338. Release those ports first if another exporter is running.
+
+macOS requires Apple's restricted `com.apple.vm.device-access` entitlement for
+direct capture. Set `KNIGHTBUS_PROVISIONING_PROFILE` to the matching profile
+when signing a DMG with `SIGNING_IDENTITY`. macOS may request permission for
+each selected device as the stream starts. Ad-hoc builds cannot carry this
+entitlement. They use the existing [KnightBus service](https://github.com/marcosmmb/knightbus/blob/main/docs/releases.md)
+for capture only. A denied permission request never falls back to the service.
+Windows export requires UsbDk. Standard users also need the KnightBus service.
+Linux requires access to the kernel USB/IP host
+interface. Use a non-storage device and keep a local input device available.
+
+To run the USB tests, build `app/usb/tests/knightbus.pro` with qmake in a
+separate build directory and run `test-knightbus` there. Set
+`KNIGHTBUS_TEST_LIBRARY` to the absolute SDK library path to include the
+in-process test. It uses temporary application state and never claims hardware.
 
 ### Windows Build Requirements
 * Qt 6.11 SDK or later (earlier versions may work but are not officially supported)
@@ -75,7 +119,7 @@ Hosting for Moonlight's Debian and L4T package repositories is graciously provid
 * [Steam Link SDK](https://github.com/ValveSoftware/steamlink-sdk) cloned on your build system
 * STEAMLINK_SDK_PATH environment variable set to the Steam Link SDK path
 
-**Steam Link Hardware Limitations**  
+**Steam Link Hardware Limitations**
 Moonlight builds for Steam Link are subject to hardware limitations of the Steam Link device:
 * Maximum resolution: **1080p (1920x1080)**
 * Maximum framerate: **60 FPS**
