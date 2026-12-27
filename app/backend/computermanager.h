@@ -242,6 +242,8 @@ public:
 
     QVector<QSharedPointer<NvComputer>> getComputers();
 
+    Q_INVOKABLE QVariantList usbHosts();
+
     void deleteHost(QSharedPointer<NvComputer> computer);
 
     void renameHost(QSharedPointer<NvComputer> computer, QString name);

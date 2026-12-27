@@ -1,4 +1,5 @@
 #include "computermanager.h"
+#include "usb/knightbus.h"
 #include "boxartmanager.h"
 #include "identitymanager.h"
 #include "nvhttp.h"
@@ -873,6 +874,9 @@ void ComputerManager::handlePairingCompleted(QSharedPointer<NvComputer> computer
     }
     m_ActivePairingAttempts.remove(computer->uuid);
 
+    if (error.isEmpty()) {
+        emit computerStateChanged(computer);
+    }
     emit pairingCompleted(computer, error);
 }
 
@@ -1032,6 +1036,21 @@ private:
                {
                    QWriteLocker lock(&m_Computer->lock);
                    m_Computer->serverCert = m_Computer->isCaTrustedIdentity() ? QSslCertificate() : serverCert;
+               }
+               // KnightBus requires a pinned certificate. Polling retries failed refreshes.
+               try {
+                   NvHTTP http(m_Computer.data());
+                   if (!http.serverCert().isNull()) {
+                       NvComputer refreshed(http, http.getServerInfo(NvHTTP::NVLL_NONE, true));
+                       QWriteLocker lock(&m_Computer->lock);
+                       if (http.serverInfoOverHttps() && refreshed.serverCert == m_Computer->serverCert &&
+                               refreshed.pairState == NvComputer::PS_PAIRED) {
+                           m_Computer->pairState = refreshed.pairState;
+                           m_Computer->knightBusProtocolVersion = refreshed.knightBusProtocolVersion;
+                       }
+                   }
+               } catch (...) {
+                   qInfo() << "Host capability refresh deferred until next poll";
                }
                emit pairingCompleted(m_Computer, nullptr, m_AttemptId);
                break;
@@ -1547,6 +1566,23 @@ QString ComputerManager::generatePinString()
     QString pinStr = QString::fromUtf8(pin);
     LiFreePairingPin(pin);
     return pinStr;
+}
+
+// USB support on paired hosts.
+QVariantList ComputerManager::usbHosts()
+{
+    QVariantList hosts;
+    QReadLocker hostsLock(&m_Lock);
+    for (auto computer : std::as_const(m_KnownHosts)) {
+        QReadLocker lock(&computer->lock);
+        if (computer->pairState == NvComputer::PS_PAIRED && !computer->serverCert.isNull() &&
+                !computer->isNvidiaServerSoftware) {
+            hosts.append(QVariantMap{{"name", computer->name},
+                {"online", computer->state == NvComputer::CS_ONLINE},
+                {"usbSupported", computer->knightBusProtocolVersion == KnightBusCapability::ProtocolVersion}});
+        }
+    }
+    return hosts;
 }
 
 #include "computermanager.moc"

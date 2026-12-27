@@ -158,6 +158,13 @@ $LINUXDEPLOY --appdir $DEPLOY_FOLDER \
   --exclude-library=libva-wayland.so* \
   --exclude-library=libva-x11.so* || fail "linuxdeploy staging failed!"
 
+if [ -n "$KNIGHTBUS_SDK_DIR" ]; then
+  python3 -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1])' "$DEPLOY_FOLDER/usr/bin/libknightbus.so" ||
+    fail "Could not load the bundled KnightBus runtime!"
+  [ -f "$DEPLOY_FOLDER/usr/share/doc/moonlight/KnightBus/THIRD-PARTY-NOTICES.txt" ] ||
+    fail "KnightBus notices were not bundled!"
+fi
+
 # Qt 6.2 on Ubuntu 22.04 was built against OpenSSL 3.0 headers where SHLIB_VERSION_NUMBER
 # is no longer defined, causing libqopensslbackend.so to skip dlopen("libssl.so.3") and
 # instead try unversioned dlopen("libssl.so") / dlopen("libcrypto.so") before scanning host

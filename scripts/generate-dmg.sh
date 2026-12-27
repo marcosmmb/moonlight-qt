@@ -71,9 +71,20 @@ macdeployqt $BUILD_FOLDER/app/Moonlight.app $EXTRA_ARGS -qmldir=$SOURCE_ROOT/app
 echo Removing dSYM files from app bundle
 find $BUILD_FOLDER/app/Moonlight.app/ -name '*.dSYM' | xargs rm -rf
 
+app="$BUILD_FOLDER/app/Moonlight.app"
+if [ -n "$KNIGHTBUS_PROVISIONING_PROFILE" ] && [ -f "$app/Contents/Frameworks/libknightbus.dylib" ]; then
+  [ -n "$SIGNING_IDENTITY" ] || fail "USB provisioning requires a signing identity"
+  cp "$KNIGHTBUS_PROVISIONING_PROFILE" "$app/Contents/embedded.provisionprofile" || fail "USB provisioning failed!"
+fi
 if [ "$SIGNING_IDENTITY" != "" ]; then
   echo Signing app bundle
-  codesign --force --deep --options runtime --timestamp --sign "$SIGNING_IDENTITY" $BUILD_FOLDER/app/Moonlight.app || fail "Signing failed!"
+  codesign --force --deep --options runtime --timestamp --sign "$SIGNING_IDENTITY" "$app" || fail "Signing failed!"
+  if [ -f "$app/Contents/embedded.provisionprofile" ] && [ -n "$KNIGHTBUS_PROVISIONING_PROFILE" ]; then
+    # Restrict USB capture to the main executable, never nested frameworks.
+    codesign --force --options runtime --timestamp --sign "$SIGNING_IDENTITY" \
+      --entitlements "$SOURCE_ROOT/app/usb/macos.entitlements" "$app" || fail "USB signing failed!"
+    codesign --verify --deep --strict "$app" || fail "USB signature verification failed!"
+  fi
 fi
 
 echo Creating DMG

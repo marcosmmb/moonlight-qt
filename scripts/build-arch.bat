@@ -233,6 +233,27 @@ echo Copying DLL dependencies
 copy %SOURCE_ROOT%\libs\windows\lib\%ARCH%\*.dll %DEPLOY_FOLDER%
 if !ERRORLEVEL! NEQ 0 goto Error
 
+if exist "%BUILD_FOLDER%\app\%BUILD_CONFIG%\knightbus.dll" (
+    copy "%BUILD_FOLDER%\app\%BUILD_CONFIG%\knightbus.dll" "%DEPLOY_FOLDER%"
+    if !ERRORLEVEL! NEQ 0 goto Error
+    set "KB_SDK=%SOURCE_ROOT%\libs\windows\knightbus"
+    if defined KNIGHTBUS_SDK_DIR set "KB_SDK=%KNIGHTBUS_SDK_DIR%"
+    if exist "!KB_SDK!\KnightBus\" (
+        xcopy /E /I /Y "!KB_SDK!\KnightBus" "%DEPLOY_FOLDER%\KnightBus"
+        if !ERRORLEVEL! NEQ 0 goto Error
+    ) else (
+        mkdir "%DEPLOY_FOLDER%\KnightBus"
+        for %%f in (LICENSE THIRD-PARTY-NOTICES.txt dependency-licenses.json release.json) do (
+            copy "!KB_SDK!\%%f" "%DEPLOY_FOLDER%\KnightBus\"
+            if !ERRORLEVEL! NEQ 0 goto Error
+        )
+        for %%d in (licenses sources) do if exist "!KB_SDK!\%%d\" (
+            xcopy /E /I /Y "!KB_SDK!\%%d" "%DEPLOY_FOLDER%\KnightBus\%%d"
+            if !ERRORLEVEL! NEQ 0 goto Error
+        )
+    )
+)
+
 echo Copying AntiHooking.dll
 copy %BUILD_FOLDER%\AntiHooking\%BUILD_CONFIG%\AntiHooking.dll %DEPLOY_FOLDER%
 if !ERRORLEVEL! NEQ 0 goto Error

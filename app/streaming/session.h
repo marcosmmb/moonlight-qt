@@ -267,6 +267,9 @@ private:
     bool m_ShouldExit;
 
     bool m_AsyncConnectionSuccess;
+#ifdef HAVE_KNIGHTBUS
+    QVariantMap m_StorageCandidate;
+#endif
     int m_PortTestResults;
 
     int m_ActiveVideoFormat;

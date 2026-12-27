@@ -176,6 +176,25 @@ jobs:
           make -j$(nproc)
           sudo make install_sw
 
+      # The rc.2 Linux binary requires GLIBC_2.38. Build the release on Ubuntu 22.04.
+      - name: Checkout KnightBus
+        uses: actions/checkout@v7
+        with:
+          repository: marcosmmb/knightbus
+          ref: 64d633cf24948dd5bfd31cac184177d3b705d93b # v0.2.0-rc.2
+          path: deps/knightbus
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.13'
+
+      - name: Build KnightBus SDK
+        working-directory: deps/knightbus
+        run: |
+          python3 tools/release.py --component sdk --target-dir "$RUNNER_TEMP/knightbus-target" \
+            --output "$RUNNER_TEMP/knightbus-sdk"
+
       - name: Install linuxdeploy
         working-directory: dep_root/bin
         run: |
@@ -184,6 +203,8 @@ jobs:
           chmod +x linuxdeploy*.AppImage
 
       - name: Build Binaries
+        env:
+          KNIGHTBUS_SDK_DIR: ${{ runner.temp }}/knightbus-sdk
         run: |
           sudo ldconfig
           scripts/build-appimage.sh
