@@ -724,7 +724,8 @@ void TestKnightBus::selectOneLiveDrive()
     QTRY_COMPARE(ui.deviceCount(), 1);
     QTRY_VERIFY(findItem(ui.choices, "usbDevice-444"));
     QVERIFY(findItem(ui.choices, "usbDevice-444")->property("checked").toBool());
-    QVERIFY(!findItem(ui.choices, "usbDevice-444")->property("text").toString().contains("next stream only"));
+    QCOMPARE(findItem(ui.choices, "usbDevice-444")->property("text").toString(),
+        drive["name"].toString() + " (storage)");
     QVERIFY(ui.warnings.isEmpty());
 }
 

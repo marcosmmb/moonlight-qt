@@ -132,7 +132,7 @@ Loader {
                         width: deviceList.width
                         objectName: "usbDevice-" + modelData.registry
                         text: (modelData.name || qsTr("USB device")) +
-                              (modelData.storage ? qsTr(" — storage") : "") +
+                              (modelData.storage ? qsTr(" (storage)") : "") +
                               (!usbSettingsGroupBox.contains(usbSettings.snapshot.physical || [], modelData) ? qsTr(" — disconnected") :
                                !usbSettingsGroupBox.isSelectable(modelData) ? qsTr(" — unavailable") : "")
                         checked: usbSettingsGroupBox.contains(usbSettingsGroupBox.selected, modelData)
