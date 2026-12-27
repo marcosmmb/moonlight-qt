@@ -39,6 +39,8 @@ private slots:
     void malformedSelections();
     void rememberedSelectionMatchesPortAndModel();
     void oldSettingsDoNotGrantConsent();
+    void storagePreferenceSurvivesRestart();
+    void storageRequiresOneLiveMatch();
     void unsupportedPeerSkipsLocalSetup();
 
     // Exporter lifecycle
@@ -215,9 +217,72 @@ void TestKnightBus::oldSettingsDoNotGrantConsent()
     drive["storage"] = true;
     QSettings().setValue("usb/devices", QJsonDocument(QJsonArray{drive}).toJson());
     KnightBusManager manager;
-    QVERIFY(manager.takeStorage().isEmpty());
+    QVERIFY(manager.storageForPrompt().isEmpty());
     QVERIFY(!manager.enabled());
     QVERIFY(manager.selectedDevices().isEmpty());
+}
+
+void TestKnightBus::storagePreferenceSurvivesRestart()
+{
+    QSettings().remove("usb/devices");
+    auto drive = Joystick.toVariantMap();
+    drive["storage"] = true;
+    {
+        KnightBusManager manager;
+        rememberStorage(drive);
+        QVERIFY(!QSettings().contains("usb/devices"));
+        const auto stored = QJsonDocument::fromJson(QSettings().value("usb/storage").toByteArray()).object();
+        QVERIFY(!stored.contains("registry"));
+        QVERIFY(!stored.contains("selectable"));
+        manager.setEnabled(false);
+        QVERIFY(manager.storageForPrompt().isEmpty());
+    }
+
+    KnightBusManager manager;
+    manager.setEnabled(true);
+    QCOMPARE(manager.selectedDevices().size(), 1);
+    const auto preference = manager.selectedDevices().first().toMap();
+    QVERIFY(preference["storage"].toBool());
+    QVERIFY(!preference.contains("registry"));
+
+    // Keeping the drive local must leave no automatic exports, even on the next stream.
+    KnightBusHost host;
+    host.protocolVersion = KnightBusCapability::ProtocolVersion;
+    QSignalSpy busy(&manager, &KnightBusManager::busyChanged);
+    QSignalSpy completed(&manager, &KnightBusManager::lastStreamErrorChanged);
+    for (int stream = 0; stream < 2; ++stream) {
+        manager.streamStarted(host);
+        QTRY_COMPARE(completed.size(), stream + 1);
+        manager.streamStopped();
+        QVERIFY(busy.isEmpty());
+        QCOMPARE(manager.selectedDevices().first().toMap(), preference);
+    }
+    drive["registry"] = "777";
+    manager.setDeviceAllowed(drive, false);
+    QVERIFY(manager.selectedDevices().isEmpty());
+    QVERIFY(!QSettings().contains("usb/storage"));
+    manager.setEnabled(false);
+}
+
+void TestKnightBus::storageRequiresOneLiveMatch()
+{
+    auto saved = Joystick.toVariantMap();
+    saved["storage"] = true;
+    auto live = saved;
+    live["registry"] = "777";
+    live["name"] = "Current enclosure";
+    QCOMPARE(matchingStorage(saved, {live}), live);
+    QVERIFY(matchingStorage(saved, {}).isEmpty());
+    QVERIFY(matchingStorage(saved, {saved, live}).isEmpty());
+    for (const auto key : {"id", "vendor", "product", "registry", "storage", "selectable"}) {
+        auto invalid = live;
+        invalid.remove(key);
+        QVERIFY2(matchingStorage(saved, {invalid}).isEmpty(), key);
+    }
+    auto other = live;
+    other["id"] = "12345";
+    QVERIFY(matchingStorage(saved, {other}).isEmpty());
+    QCOMPARE(matchingStorage(saved, {other, live}), live);
 }
 
 void TestKnightBus::unsupportedPeerSkipsLocalSetup()
@@ -653,12 +718,13 @@ void TestKnightBus::selectOneLiveDrive()
     QTRY_VERIFY(findItem(ui.choices, "usbDevice-222"));
     QVERIFY(!findItem(ui.choices, "usbDevice-222")->isEnabled());
 
-    // A replacement on the same port must not inherit the pending selection.
+    // The checkmark follows the model and port across a new registry ID.
     drive["registry"] = "444";
     ui.showDevices({drive});
-    QTRY_COMPARE(ui.deviceCount(), 2);
+    QTRY_COMPARE(ui.deviceCount(), 1);
     QTRY_VERIFY(findItem(ui.choices, "usbDevice-444"));
-    QVERIFY(!findItem(ui.choices, "usbDevice-444")->property("checked").toBool());
+    QVERIFY(findItem(ui.choices, "usbDevice-444")->property("checked").toBool());
+    QVERIFY(!findItem(ui.choices, "usbDevice-444")->property("text").toString().contains("next stream only"));
     QVERIFY(ui.warnings.isEmpty());
 }
 

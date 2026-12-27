@@ -62,8 +62,8 @@ public:
     bool busy() const { return m_busy; }
     Q_INVOKABLE void setDeviceAllowed(const QVariantMap& device, bool allowed);
     Q_INVOKABLE void refresh();
-    // Take the pending choice once, on the UI thread, before asking for consent.
-    QVariantMap takeStorage();
+    // Resolve the remembered drive on the connection thread before asking for consent.
+    QVariantMap storageForPrompt();
     // Safe from any thread. Stopping also cancels pending setup.
     void streamStarted(const KnightBusHost& host);
     void streamStopped();
@@ -86,7 +86,6 @@ private:
     QString m_lastStreamError;
     bool m_busy = false;
     QVariantMap m_pendingDevice;
-    QVariantMap m_storage;
 };
 
 #endif

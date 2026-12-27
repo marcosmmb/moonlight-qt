@@ -1801,6 +1801,17 @@ bool Session::startConnectionAsync()
                                                                          false);
     }
 
+#ifdef HAVE_KNIGHTBUS
+    if (auto usb = KnightBusManager::instance()) {
+        QReadLocker locker(&m_Computer->lock);
+        if (m_Computer->pairState == NvComputer::PS_PAIRED && !m_Computer->serverCert.isNull()
+            && m_Computer->knightBusProtocolVersion == KnightBusCapability::ProtocolVersion) {
+            locker.unlock();
+            m_StorageCandidate = usb->storageForPrompt();
+        }
+    }
+#endif
+
     int err = LiStartConnection(&hostInfo, &m_StreamConfig, &k_ConnCallbacks,
                                 &m_VideoCallbacks, &m_AudioCallbacks,
                                 NULL, 0, NULL, 0);
@@ -1965,7 +1976,7 @@ void Session::exec()
                         m_Computer->serverCert, IdentityManager::get()->getSslConfig(), m_Computer->knightBusProtocolVersion};
             }
         }
-        const auto storage = usb->takeStorage();
+        const auto storage = std::move(m_StorageCandidate);
         if (!host.certificate.isNull()) {
             if (!storage.isEmpty() && host.protocolVersion == KnightBusCapability::ProtocolVersion) {
                 const auto name = storage.value("name").toString().simplified();

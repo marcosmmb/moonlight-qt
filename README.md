@@ -81,16 +81,21 @@ entitlement. They use the existing [KnightBus service](https://github.com/marcos
 for capture only. A denied permission request never falls back to the service.
 Windows export requires UsbDk. Standard users also need the KnightBus service.
 Linux requires access to the kernel USB/IP host
-interface. Use a non-storage device and keep a local input device available.
+interface. Keep a local input device available.
 
 ### Sharing a USB drive from a Mac
 
 Enable USB forwarding and storage requests on the paired Windows host. In
-Moonlight's USB Settings, select one drive for the next stream. Look for the
-USB device or enclosure name, which may differ from the Finder volume name.
-Storage selections are never saved. Close files on **all** its volumes. When
-the stream starts, check the drive and host before choosing **Unmount and
-share**. Choose **Keep local** to stream without sharing that drive.
+Moonlight's USB Settings, select one drive. Look for the USB device or
+enclosure name, which may differ from the Finder volume name. Moonlight
+remembers the model and USB port across streams and restarts. Select the
+drive again if you move it to another port.
+
+When a matching drive is connected, Moonlight asks before sharing it on
+each stream. Check the drive and host each time, especially if you swapped
+disks in an enclosure. Close files on **all** its volumes before choosing
+**Unmount and share**. **Keep local** skips sharing for this stream and
+preserves the selection. Uncheck the drive in USB Settings to forget it.
 
 The SDK asks macOS for a clean unmount only after the host accepts storage.
 Busy drives, synthesized APFS layouts and bridges with multiple disks are

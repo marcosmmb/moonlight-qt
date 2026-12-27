@@ -25,7 +25,7 @@ Loader {
         }
         function contains(list, device) {
             for (var i = 0; i < list.length; ++i) {
-                if ((device.storage || list[i].storage) && device.registry !== list[i].registry) continue
+                if (!!device.storage !== !!list[i].storage) continue
                 if (device.id && list[i].id === device.id &&
                     list[i].vendor === device.vendor && list[i].product === device.product) return true
             }
@@ -75,7 +75,7 @@ Loader {
                 ToolTip.delay: 1000
                 ToolTip.timeout: 10000
                 ToolTip.visible: hovered
-                ToolTip.text: qsTr("Use selected USB devices on your host while streaming. Only non-storage devices are remembered on their USB port. Devices may be unavailable locally.")
+                ToolTip.text: qsTr("Use selected USB devices on your host while streaming. Moonlight remembers devices by model and USB port. Devices may be unavailable locally.")
                 Accessible.name: text
                 Accessible.description: ToolTip.text
             }
@@ -84,7 +84,7 @@ Loader {
                 width: parent.width
                 visible: usbSettingsGroupBox.hasStorage
                 wrapMode: Text.Wrap
-                text: qsTr("Storage is for the next stream only. Enable storage requests on the host. Close local files before sharing, then eject the drive on the host before disconnecting.")
+                text: qsTr("Moonlight asks before sharing this drive each stream. Close local files before sharing and eject the drive on the host before disconnecting.")
             }
             ComboBox {
                 id: devicePicker
@@ -132,7 +132,7 @@ Loader {
                         width: deviceList.width
                         objectName: "usbDevice-" + modelData.registry
                         text: (modelData.name || qsTr("USB device")) +
-                              (modelData.storage ? qsTr(" — storage, next stream only") : "") +
+                              (modelData.storage ? qsTr(" — storage") : "") +
                               (!usbSettingsGroupBox.contains(usbSettings.snapshot.physical || [], modelData) ? qsTr(" — disconnected") :
                                !usbSettingsGroupBox.isSelectable(modelData) ? qsTr(" — unavailable") : "")
                         checked: usbSettingsGroupBox.contains(usbSettingsGroupBox.selected, modelData)
@@ -154,7 +154,7 @@ Loader {
                         ToolTip.delay: 1000
                         ToolTip.timeout: 10000
                         ToolTip.text: (modelData.name || qsTr("USB device")) + " (" + Number(modelData.vendor).toString(16) + ":" + Number(modelData.product).toString(16) + ")\n\n" +
-                                      qsTr("Changes apply to the next stream. Select again after reconnecting this device.")
+                                      qsTr("Changes apply to the next stream. Select again if you change USB ports.")
                         ToolTip.visible: hovered
                         Accessible.description: ToolTip.text
                     }

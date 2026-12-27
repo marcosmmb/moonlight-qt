@@ -149,7 +149,8 @@ std::vector<knightbus::sdk::selection> selectedModels(const QJsonArray& selected
 // Remember the selected model at its USB port, not an OS capture incarnation.
 bool sameSelectedDevice(const QJsonObject& selected, const QJsonObject& physical)
 {
-    return !selected["id"].toString().isEmpty() && selected["vendor"].isDouble()
+    return selected["storage"].toBool() == physical["storage"].toBool()
+        && !selected["id"].toString().isEmpty() && selected["vendor"].isDouble()
         && selected["product"].isDouble() && selected["id"] == physical["id"]
         && selected["vendor"] == physical["vendor"] && selected["product"] == physical["product"];
 }
@@ -321,6 +322,19 @@ using namespace KnightBus;
 namespace {
 KnightBusManager* managerInstance = nullptr;
 
+// Keep drive preferences out of the ordinary, automatically forwarded devices.
+constexpr auto StorageKey = "usb/storage";
+
+QVariantMap storagePreference()
+{
+    const auto saved = QJsonDocument::fromJson(QSettings().value(StorageKey).toByteArray()).object();
+    if (!saved["id"].toString().toULongLong() || saved["vendor"].toInt(-1) < 0 || saved["product"].toInt(-1) < 0) {
+        return {};
+    }
+    return {{"id", saved["id"].toString()}, {"vendor", saved["vendor"].toInt()},
+        {"product", saved["product"].toInt()}, {"name", saved["name"].toString()}, {"storage", true}};
+}
+
 QVariantList loadDevices()
 {
     const auto bytes = QSettings().value("usb/devices").toByteArray();
@@ -340,6 +354,32 @@ void saveDevices(const QVariantList& devices)
 }
 
 } // namespace
+
+void KnightBus::rememberStorage(const QVariantMap& device)
+{
+    // A live registry ID and approval belong exclusively to one stream.
+    const auto row = QJsonObject::fromVariantMap(device);
+    const QJsonObject saved {{"id", row["id"]}, {"vendor", row["vendor"]},
+                             {"product", row["product"]}, {"name", row["name"]}};
+    QSettings().setValue(StorageKey, QJsonDocument(saved).toJson(QJsonDocument::Compact));
+}
+
+QVariantMap KnightBus::matchingStorage(const QVariantMap& preference, const QVariantList& devices)
+{
+    const auto selected = QJsonObject::fromVariantMap(preference);
+    QVariantMap match;
+    for (const auto& entry : devices) {
+        const auto live = entry.toMap();
+        if (sameSelectedDevice(selected, QJsonObject::fromVariantMap(live))) {
+            if (!match.isEmpty() || !live.value("storage").toBool() || !live.value("selectable").toBool()
+                || !live.value("registry").toString().toULongLong()) {
+                return {};
+            }
+            match = live;
+        }
+    }
+    return match;
+}
 
 // Serialize SDK session calls on one thread. The generation changes immediately on
 // stop, so a queued stop can also interrupt an in-flight exchange or activity.
@@ -426,6 +466,21 @@ public:
         emit busyChanged(false);
     }
 
+    QVariantMap storageForPrompt(const QVariantMap& preference)
+    {
+        if (m_session.exporting()) {
+            return {};
+        }
+        try {
+            return matchingStorage(preference, inventory());
+        }
+        catch (const Error& error) {
+            stop();
+            emit errorChanged(error.message);
+            return {};
+        }
+    }
+
     void refresh()
     {
         if (m_session.exporting()) {
@@ -434,25 +489,7 @@ public:
         }
 
         try {
-            openInventory();
-            QVariantList devices;
-            for (const auto& device : sdkCall([&] { return m_session.inventory(); })) {
-                auto row = displayDevice(device);
-#ifdef KB_MANAGED_STORAGE
-                if (!device.selectable) {
-                    try {
-                        if (m_session.storage_candidate(device.registry)) {
-                            row["storage"] = true;
-                            row["selectable"] = true;
-                        }
-                    }
-                    catch (const knightbus::sdk::error&) {
-                        // A drive disappearing during inspection must not hide other devices.
-                    }
-                }
-#endif
-                devices.append(row);
-            }
+            const auto devices = inventory();
             emit errorChanged({});
             emit snapshotChanged({
                 {"physical", devices},
@@ -511,6 +548,30 @@ public:
     }
 
 private:
+    QVariantList inventory()
+    {
+        openInventory();
+        QVariantList devices;
+        for (const auto& device : sdkCall([&] { return m_session.inventory(); })) {
+            auto row = displayDevice(device);
+#ifdef KB_MANAGED_STORAGE
+            if (!device.selectable) {
+                try {
+                    if (m_session.storage_candidate(device.registry)) {
+                        row["storage"] = true;
+                        row["selectable"] = true;
+                    }
+                }
+                catch (const knightbus::sdk::error&) {
+                    // A drive disappearing during inspection must not hide other devices.
+                }
+            }
+#endif
+            devices.append(row);
+        }
+        return devices;
+    }
+
     void openInventory()
     {
         if (!m_session.discovering()) {
@@ -592,21 +653,26 @@ bool KnightBusManager::enabled() const
 QVariantList KnightBusManager::selectedDevices() const
 {
     auto devices = loadDevices();
-    if (!m_storage.isEmpty()) {
-        devices.append(m_storage);
+    const auto storage = storagePreference();
+    if (!storage.isEmpty()) {
+        devices.append(storage);
     }
     return devices;
 }
 
-QVariantMap KnightBusManager::takeStorage()
+QVariantMap KnightBusManager::storageForPrompt()
 {
-    if (m_storage.isEmpty()) {
+    const auto preference = storagePreference();
+    if (!enabled() || preference.isEmpty()) {
         return {};
     }
-    auto device = m_storage;
-    m_storage.clear();
-    emit preferencesChanged();
-    return enabled() ? device : QVariantMap {};
+    // Settings may never have been opened, or the drive may have reconnected.
+    // Read fresh inventory on the SDK thread without blocking the UI.
+    QVariantMap live;
+    QMetaObject::invokeMethod(m_worker, [&] {
+        live = m_worker->storageForPrompt(preference);
+    }, Qt::BlockingQueuedConnection);
+    return live;
 }
 
 void KnightBusManager::setEnabled(bool enabled)
@@ -614,7 +680,6 @@ void KnightBusManager::setEnabled(bool enabled)
     // Save the setting before cancelling pending stream setup.
     QSettings().setValue("usb/enabled", enabled);
     m_pendingDevice.clear();
-    m_storage.clear();
     streamStopped();
     emit preferencesChanged();
 }
@@ -628,7 +693,7 @@ void KnightBusManager::finishInspection(const QString& registry, bool selectable
         auto devices = loadDevices();
         if (selectedDevices().size() < MaxDevices && !devices.contains(m_pendingDevice)) {
             if (m_pendingDevice.value("storage").toBool()) {
-                m_storage = m_pendingDevice;
+                rememberStorage(m_pendingDevice);
             }
             else {
                 devices.append(m_pendingDevice);
@@ -645,9 +710,13 @@ void KnightBusManager::finishInspection(const QString& registry, bool selectable
 
 void KnightBusManager::setDeviceAllowed(const QVariantMap& device, bool allowed)
 {
-    if (!allowed && !m_storage.isEmpty() && device.value("registry") == m_storage.value("registry")) {
-        m_storage.clear();
-        emit preferencesChanged();
+    const bool storage = device.value("storage").toBool();
+    if (storage && !allowed) {
+        if (sameSelectedDevice(QJsonObject::fromVariantMap(storagePreference()), QJsonObject::fromVariantMap(device))) {
+            QSettings().remove(StorageKey);
+            streamStopped();
+            emit preferencesChanged();
+        }
         return;
     }
     auto devices = loadDevices();
@@ -663,9 +732,8 @@ void KnightBusManager::setDeviceAllowed(const QVariantMap& device, bool allowed)
             return;
         }
     }
-    const bool storage = device.value("storage").toBool();
     if (!allowed || !enabled() || m_busy || selectedDevices().size() >= MaxDevices
-        || (storage && !m_storage.isEmpty())
+        || (storage && !storagePreference().isEmpty())
         || !m_snapshot["physical"].toList().contains(device)) {
         return;
     }

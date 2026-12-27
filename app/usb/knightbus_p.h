@@ -34,6 +34,8 @@ struct Error
 };
 
 Options localOptions();
+void rememberStorage(const QVariantMap& device);
+QVariantMap matchingStorage(const QVariantMap& preference, const QVariantList& devices);
 bool sameSelectedDevice(const QJsonObject& selected, const QJsonObject& physical);
 QJsonObject exchangeIdentity(const KnightBusHost& host, const QJsonObject& identity,
     const Cancelled& cancelled, const ValidateIdentity& validate);
